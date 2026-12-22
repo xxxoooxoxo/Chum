@@ -1,0 +1,81 @@
+/// The type grid. iA Writer Duo sets most letters 600/1000 em wide and `m`, `w`, `M`, `W` and a
+/// few others 900/1000, so every position in a line is a whole number of 300/1000 em units.
+namespace chum.grid
+
+/// One unit as a fraction of the font size.
+pub const EM: f32 = 0.3
+/// An ordinary letter.
+pub const CELL: u64 = 2
+priv const TAB: u64 = 8
+
+/// Characters 900/1000 em wide in the bundled font, sorted.
+priv const WIDE: [u32; 41] = [
+    0x25, 0x40, 0x4d, 0x57, 0x6d, 0x77, 0xa9, 0xc6, 0xe6, 0x152, 0x153, 0x174, 0x175
+    0x39c, 0x3a6, 0x3a8, 0x3c6, 0x3c8, 0x3c9, 0x3ce
+    0x409, 0x40a, 0x414, 0x416, 0x41c, 0x424, 0x428, 0x429, 0x42b, 0x42e
+    0x436, 0x444, 0x448, 0x449, 0x44b, 0x44e, 0x459, 0x45a
+    0x2014, 0x2026, 0x1e81
+]
+
+/// A grapheme: where it ends, its width in units, and whether it must be drawn on its own
+/// because its glyph may come from another font.
+@derive(Copy, Eq, Show)
+pub struct Glyph {
+    pub end: u64
+    pub units: u64
+    pub solo: bool = false
+}
+
+/// The width of a character the bundled font draws on the grid, or 0 for any other.
+priv fn scalar_units(c: u32) -> u64 {
+    let known = (c >= 0x20 && c < 0x7f) || (c >= 0xa1 && c < 0x180)
+        || (c >= 0x391 && c < 0x3cf && !(c == 0x399 || c == 0x3aa || c == 0x3af || c == 0x3b9 || c == 0x3ca))
+        || (c >= 0x401 && c < 0x460)
+        || c == 0x2013 || c == 0x2014 || (c >= 0x2018 && c < 0x201f) || c == 0x2022 || c == 0x2026
+    if !known || c == 0xad { return 0 }
+    for w in WIDE { if w == c { return 3 } }
+    CELL
+}
+
+/// The grapheme at byte `at`, which must be before the end of `text`.
+pub fn next(text: str, at: u64) -> Glyph {
+    let b = text.byte(at)
+    let alone = at + 1 >= text.len() || text.byte(at + 1) < 0x80
+    if b < 0x80 && alone {
+        if b == '\t' { return Glyph { end: at + 1, units: TAB, solo: true } }
+        if b < 0x20 || b == 0x7f { return Glyph { end: at + 1, units: 0, solo: true } }
+        // Most text is ASCII, so it skips the table.
+        let wide = b == 'm' || b == 'w' || b == 'M' || b == 'W' || b == '%' || b == '@'
+        return Glyph { end: at + 1, units: if wide { 3 } else { CELL } }
+    }
+    let g = std.text.cluster_at(text, at)
+    let d = std.text.decode_char(text, at)
+    if at + d.len == g.end {
+        let units = scalar_units(d.c)
+        if units > 0 { return Glyph { end: g.end, units } }
+    }
+    Glyph { end: g.end, units: if g.width == 2 { CELL * 2 } else { CELL }, solo: true }
+}
+
+/// Whether a grapheme is an emoji, which text runs can't draw in colour.
+pub fn is_emoji(cluster: str) -> bool {
+    let c = std.text.decode_char(cluster, 0).c
+    (c >= 0x1f000 && c < 0x1fb00) || cluster.contains("\u{fe0f}") || (c >= 0x2300 && c < 0x2c00)
+}
+
+/// The start of the grapheme that ends at byte `at`.
+pub fn prev(text: str, at: u64) -> u64 {
+    if at == 0 { 0 } else { std.text.prev_grapheme(text, at) }
+}
+
+/// The width of `text[from..to]` in units.
+pub fn span(text: str, from: u64, to: u64) -> u64 {
+    let units: u64 = 0
+    let at = from
+    while at < to {
+        let g = next(text, at)
+        units += g.units
+        at = g.end
+    }
+    units
+}

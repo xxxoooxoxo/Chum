@@ -1,0 +1,714 @@
+/// Draws the note, its quiet footer, and the pop-ups over it.
+namespace chum.app
+
+priv const FADE: f32 = 24.0
+
+@derive(Copy)
+priv struct Palette {
+    bg: ui.Color
+    /// The pop-ups' surface and edge.
+    card: ui.Color
+    rule: ui.Color
+    /// Fills for hovered, pressed and chosen things.
+    hover: ui.Color
+    pick: ui.Color
+    text: ui.Color
+    code: ui.Color
+    quiet: ui.Color
+    dim: ui.Color
+    label: ui.Color
+    caret: ui.Color
+    select: ui.Color
+    found: ui.Color
+    /// Behind ==highlighted== words.
+    lit: ui.Color
+    warn: ui.Color
+    typo: ui.Color
+}
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+priv fn palette(light: bool) -> Palette {
+    if light {
+        Palette {
+            bg: rgb(0xf7f7f7), card: rgb(0xffffff), rule: rgb(0xdcdcdc), hover: rgb(0xededed), pick: rgb(0xe4e4e4)
+            text: rgb(0x1a1a1a), code: rgb(0x555555), quiet: rgb(0xa3a3a3), dim: rgb(0xc2c2c2), label: rgb(0x6b6b6b)
+            caret: rgb(0x00aeef), select: rgb(0xbfe6f7), found: rgb(0xffe08a), lit: rgb(0xd9f0fb), warn: rgb(0xb3261e), typo: rgb(0xe5484d)
+        }
+    } else {
+        Palette {
+            bg: rgb(0x1a1a1a), card: rgb(0x232323), rule: rgb(0x3a3a3a), hover: rgb(0x2b2b2b), pick: rgb(0x363636)
+            text: rgb(0xd6d6d6), code: rgb(0xa6a6a6), quiet: rgb(0x6b6b6b), dim: rgb(0x4a4a4a), label: rgb(0x949494)
+            caret: rgb(0x15bdec), select: rgb(0x1d4a5c), found: rgb(0x6a5512), lit: rgb(0x1b3d4a), warn: rgb(0xff8a80), typo: rgb(0xff6b61)
+        }
+    }
+}
+
+/// The note as shown, with text still being composed spliced in at the caret.
+priv fn shown(s: State) -> str {
+    if s.compose.is_empty() { return s.buf.text.clone() }
+    let out = s.buf.text[..s.buf.at].clone()
+    out.push(s.compose)
+    out.push(s.buf.text[s.buf.at..])
+    out
+}
+
+/// The stretch that stays dark in focus mode.
+priv fn lit(s: State, text: str, at: u64) -> chum.edit.Span {
+    if s.shape is .Sentence { chum.edit.sentence_at(text, at) } else { chum.edit.line_at(text, at) }
+}
+
+/// An emoji to draw in colour, which text runs can't.
+priv struct Emoji {
+    text: str
+    /// The room it has, which it sits in the middle of.
+    at: ui.Rect
+    size: f32
+    alpha: f32
+}
+
+/// Emoji are nodes, so they go in once everything on the page is painted.
+priv fn emoji_nodes(mut v: ui.View<Msg>, emoji: Vec<Emoji>) {
+    for i in 0..emoji.len() {
+        let e = emoji[i]
+        let pad = ui.Insets { left: e.at.x + (e.at.w - e.size) / 2.0, top: e.at.y + (e.at.h - e.size) / 2.0, right: 0.0, bottom: 0.0 }
+        v.stack_at("emoji", i, ui.Box { w: .Hug, h: .Hug, pad }) { mut v =>
+            v.icon("glyph", e.text, ui.Size { w: e.size, h: e.size }, ui.IconSpec { kind: .Emoji, tint: .Native { alpha: e.alpha } })
+        }
+    }
+}
+
+/// Draws `text[from..to]` starting at `x`, giving glyphs that may leave the grid their own run.
+priv fn paint_run(mut v: ui.View<Msg>, mut emoji: Vec<Emoji>, text: str, from: u64, to: u64, x: f32, y: f32, g: Geo, font: ui.Font, color: ui.Color, alpha: f32) -> f32 {
+    let start = from
+    let at = from
+    let left = x
+    let units: u64 = 0
+    while at < to {
+        let k = chum.grid.next(text, at)
+        if k.solo {
+            left = flush(mut v, text, start, at, left, y, units, g, font, color)
+            let cluster = text[at..k.end].clone()
+            if k.units == chum.grid.CELL * 2 && chum.grid.is_emoji(cluster) {
+                emoji.push(Emoji { text: move cluster, at: ui.Rect.new(left, y, g.unit * 4.0, g.line), size: font.size_pt * 1.1, alpha })
+            } else if cluster != "\t" {
+                let _ = flush(mut v, text, at, k.end, left, y, k.units, g, font, color)
+            }
+            left += k.units.to_f32() * g.unit
+            start = k.end
+            units = 0
+        } else {
+            units += k.units
+        }
+        at = k.end
+    }
+    flush(mut v, text, start, to, left, y, units, g, font, color)
+}
+
+priv fn flush(mut v: ui.View<Msg>, text: str, from: u64, to: u64, x: f32, y: f32, units: u64, g: Geo, font: ui.Font, color: ui.Color) -> f32 {
+    let w = units.to_f32() * g.unit
+    if to > from {
+        // The spare width keeps rounding from ever clipping the last letter.
+        let _ = v.paint_text(text[from..to], ui.PaintText { at: ui.Rect.new(x, y, w + g.unit * 2.0, g.line), color, font })
+    }
+    x + w
+}
+
+/// Fills behind the part of `m` that falls on row `r`.
+priv fn paint_span(mut v: ui.View<Msg>, text: str, r: chum.flow.Row, m: chum.edit.Span, left: f32, y: f32, g: Geo, fill: ui.Color, radius: f32) {
+    let lo = std.num.max(m.lo, r.start)
+    let hi = std.num.min(m.hi, r.end)
+    if lo >= hi { return }
+    let a = left + chum.grid.span(text, r.start, lo).to_f32() * g.unit
+    let w = chum.grid.span(text, lo, hi).to_f32() * g.unit
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(a - 1.0, y + 3.0, w + 2.0, g.line - 6.0), fill, radius })
+}
+
+/// A task's box, in the room its brackets take up.
+priv fn paint_box(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, g: Geo, size: f32, done: bool, c: Palette) {
+    let side = std.f32.round(size * 0.9)
+    let at = ui.Rect.new(std.f32.round(x + (w - side) / 2.0), std.f32.round(y + (g.line - side) / 2.0), side, side)
+    if !done {
+        let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.clear(), radius: side * 0.3, border_w: 1.5, border_color: c.quiet })
+        return
+    }
+    let _ = v.paint_rect(ui.PaintRect { at, fill: c.quiet, radius: side * 0.3 })
+    let font = ui.Font.aligned(side * 0.72, ui.FACE_BOLD, .Center)
+    let _ = v.paint_text("✓", ui.PaintText { at, color: c.bg, font })
+}
+
+/// A row of dots under the part of `t` that falls on row `r`.
+priv fn paint_typo(mut v: ui.View<Msg>, text: str, r: chum.flow.Row, t: chum.edit.Span, left: f32, y: f32, g: Geo, size: f32, ink: ui.Color) {
+    let lo = std.num.max(t.lo, r.start)
+    let hi = std.num.min(t.hi, r.end)
+    let a = left + chum.grid.span(text, r.start, lo).to_f32() * g.unit
+    let w = chum.grid.span(text, lo, hi).to_f32() * g.unit
+    paint_dots(mut v, a, y + g.line * 0.5 + size * 0.52, w, ink)
+}
+
+/// A row of dots `w` wide, for under a misspelled word.
+priv fn paint_dots(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, ink: ui.Color) {
+    let n = ((w + 2.0) / 4.0).to_u64()
+    let from = x + (w - (n.to_f32() * 4.0 - 2.0)) / 2.0
+    for i in 0..n {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(from + i.to_f32() * 4.0, std.f32.round(y), 2.0, 2.0), fill: ink, radius: 1.0 })
+    }
+}
+
+priv fn paint_page(s: State, mut v: ui.View<Msg>, text: str, p: chum.flow.Page, cards: [Card], g: Geo, c: Palette, scroll: f32, caret: f32, dimmed: f32) {
+    let emoji: Vec<Emoji> = []
+    let at = s.buf.at + (if s.compose.is_empty() { 0 } else { std.num.min(s.compose_at, s.compose.len()) })
+    let first = row_for(cards, g.line, scroll - TOP)
+    let last = std.num.min(row_for(cards, g.line, scroll + g.h - TOP) + 1, p.rows.len())
+    let sel = s.buf.selection()
+    let on = if dimmed > 0.0 { lit(s, text, at) } else { chum.edit.Span { lo: 0, hi: text.len() } }
+    let select = if s.focused { c.select } else { c.pick }
+    let inks: Vec<chum.md.Ink> = []
+    let styled = std.u64.MAX
+    for i in first..last {
+        let r = p.rows[i]
+        let y = TOP + row_y(cards, g.line, i) - scroll
+        let left = g.left + r.indent.to_f32() * g.unit
+        if p.paras[r.para].block is .Attachment {
+            let index = card_index(cards, i)
+            if index < cards.len() {
+                let selected = sel.lo < r.end && sel.hi > r.start
+                let away = at < r.start || at > r.end
+                paint_card(s, mut v, cards[index], g, c, y, selected, if away { dimmed } else { 0.0 })
+            }
+            continue
+        }
+        // Offsets into the note don't line up while text is being composed.
+        if s.compose.is_empty() { for m in s.laid.marks { if m != sel { paint_span(mut v, text, r, m, left, y, g, c.found, 3.0) } } }
+        if sel.lo < sel.hi && sel.lo <= r.end && sel.hi > r.start {
+            let a = left + chum.grid.span(text, r.start, std.num.max(sel.lo, r.start)).to_f32() * g.unit
+            let b = left + chum.grid.span(text, r.start, std.num.min(sel.hi, r.end)).to_f32() * g.unit
+            // A selected line break shows as a sliver past the last word.
+            let w = b - a + (if r.last && sel.hi > r.end { g.unit * 2.0 } else { 0.0 })
+            if w > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(a, y, w, g.line), fill: select }) }
+        }
+        if !s.compose.is_empty() && s.buf.at < r.end && s.buf.at + s.compose.len() > r.start {
+            let a = left + chum.grid.span(text, r.start, std.num.max(s.buf.at, r.start)).to_f32() * g.unit
+            let b = left + chum.grid.span(text, r.start, std.num.min(s.buf.at + s.compose.len(), r.end)).to_f32() * g.unit
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(a, y + g.line - 4.0, b - a, 1.5), fill: c.quiet })
+        }
+        if s.compose.is_empty() {
+            for t in s.typos {
+                if t.hi <= r.start || t.lo >= r.end { continue }
+                // Don't call a word wrong while it's still being typed.
+                if s.buf.is_typing() && t.lo <= at && at <= t.hi { continue }
+                let near = t.lo >= on.lo && t.hi <= on.hi
+                paint_typo(mut v, text, r, t, left, y, g, s.size, c.typo.with_alpha(if near { 1.0 } else { 1.0 - dimmed * 0.65 }))
+            }
+        }
+        if r.para != styled {
+            inks.clear()
+            chum.md.style(text, p.paras[r.para], mut inks)
+            styled = r.para
+        }
+        for k in inks {
+            if k.lit { paint_span(mut v, text, r, chum.edit.Span { lo: k.start, hi: k.end }, left, y, g, c.lit, 0.0) }
+        }
+        let x = left
+        for k in inks {
+            let from = std.num.max(k.start, r.start)
+            let to = std.num.min(k.end, r.end)
+            if from >= to { continue }
+            let face = FACE + (if k.bold { 1 } else { 0 }) + (if k.italic { 2 } else { 0 })
+            let font = ui.Font.sized(s.size, face)
+            if k.tone is .Box {
+                let a = chum.grid.span(text, k.start, k.end).to_f32() * g.unit
+                paint_box(mut v, x, y, a, g, s.size, text.byte(k.start + 1) != ' ', c)
+                x += a
+                continue
+            }
+            let ink = match k.tone { .Text | .Box => c.text, .Quiet => c.quiet, .Code => c.code }
+            // Split where focus begins and ends.
+            let a = std.num.clamp(on.lo, from, to)
+            let b = std.num.clamp(on.hi, a, to)
+            let faint = ink.mix_srgb(c.dim, dimmed)
+            let alpha = 1.0 - dimmed * 0.7
+            x = paint_run(mut v, mut emoji, text, from, a, x, y, g, font, faint, alpha)
+            x = paint_run(mut v, mut emoji, text, a, b, x, y, g, font, ink, 1.0)
+            x = paint_run(mut v, mut emoji, text, b, to, x, y, g, font, faint, alpha)
+        }
+    }
+    if text.is_empty() {
+        let font = ui.Font.sized(s.size, FACE)
+        let _ = v.paint_text("Start writing", ui.PaintText { at: ui.Rect.new(g.left, TOP - scroll, g.unit * 40.0, g.line), color: c.dim, font })
+    }
+    if s.focused && s.page_on && !s.rendered() && !s.buf.has_selection() && caret > 0.0 {
+        let row = p.row_at(at)
+        let r = p.rows[row]
+        let file = p.paras[r.para].block is .Attachment
+        let x = if file { if at == r.start { g.left - 5.0 } else { g.left + column(g) + 5.0 } }
+            else { g.left + p.x_at(text, row, at).to_f32() * g.unit }
+        let top = row_y(cards, g.line, row)
+        let line = if file { row_y(cards, g.line, row + 1) - top } else { g.line }
+        let tall = if file { line - 12.0 } else { std.f32.round(s.size * 1.3) }
+        let y = TOP + top - scroll + (line - tall) / 2.0
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 1.25, y, 2.5, tall), fill: c.caret.with_alpha(caret), radius: 1.25 })
+    }
+    let k = card_index(cards, first)
+    while k < cards.len() && cards[k].row < last {
+        let card = cards[k]
+        let r = p.rows[card.row]
+        let away = at < r.start || at > r.end
+        card_nodes(s, mut v, card, g, c, TOP + card.top - scroll, if away { dimmed } else { 0.0 })
+        k += 1
+    }
+    emoji_nodes(mut v, emoji)
+}
+
+priv fn grouped(n: u64) -> str {
+    let raw = "$n"
+    let out: str = ""
+    for i in 0..raw.len() {
+        if i > 0 && (raw.len() - i) % 3 == 0 { out.push(",") }
+        out.push(raw[i..i + 1])
+    }
+    out
+}
+
+priv fn count_label(s: State) -> str {
+    let chosen = s.buf.has_selection()
+    if s.selected_card() is .Some(i) {
+        let info = s.files.get(s.laid.cards[i].link.name) ?? FileInfo {}
+        return if info.present { chum.media.size(info.bytes) } else { "1 file" }
+    }
+    let span = if chosen { s.buf.selection() } else { chum.edit.Span { lo: 0, hi: s.buf.text.len() } }
+    let words = if chosen { writing_count(s.buf.text, s.laid.page, span, false) } else { s.laid.words }
+    match s.count {
+        .Words => if words == 1 { "1 word" } else { "${grouped(words)} words" }
+        .Characters => {
+            let n = writing_count(s.buf.text, s.laid.page, span, true)
+            if n == 1 { "1 character" } else { "${grouped(n)} characters" }
+        }
+        .Minutes => "${grouped((words + 199) / 200)} min read"
+    }
+}
+
+/// Shortens `text` with an ellipsis so it fits in `w` points.
+priv fn fit(mut v: ui.View<Msg>, text: str, font: ui.Font, w: f32) -> str {
+    let full = v.measure_text(text, font)
+    if full <= w { return text.clone() }
+    let end = (text.len().to_f32() * w / full).to_u64()
+    end = text.floor_char_boundary(std.num.min(end, text.len()))
+    loop {
+        let cut = text[..end].clone()
+        let tidy = cut.trim().clone()
+        tidy.push("…")
+        if end == 0 || v.measure_text(tidy, font) <= w { return tidy }
+        end = std.text.prev_grapheme(text, end)
+    }
+}
+
+/// "2 of 7" while searching: where the selection is among the matches.
+priv fn match_label(s: State, marks: Vec<chum.edit.Span>) -> str {
+    let sel = s.buf.selection()
+    let n = marks.len()
+    for i in 0..n { if marks[i] == sel { return "${i + 1} of $n" } }
+    if n == 0 { "No matches" } else if n == 1 { "1 match" } else { "$n matches" }
+}
+
+/// The field in the open pop-up, for giving it the keyboard.
+priv fn field_id() -> ui.Id {
+    ui.key("root").child("over").child("card").child("search").child("box").child("field")
+}
+
+/// A button whose target fills the footer's height, with a smaller pill that shows its state.
+priv fn foot_button(mut v: ui.View<Msg>, key: str, c: Palette, w: ui.Sizing, move msg: Msg, face: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { w, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        // Before any child, this applies to the button itself.
+        v.on_click(move msg)
+        let pill = v.style(ui.Style {
+            radius: 7.0, inherit_hover: true, transition: .Snap
+            bg: .Some(c.pick.with_alpha(0.0)), hover_bg: .Some(c.hover), pressed_bg: .Some(c.pick)
+        })
+        v.row("pill", ui.Box { w, h: .Fixed(28.0), align: .Center, justify: .Center, style: pill }) { mut v => face(mut v) }
+    }
+}
+
+priv fn icon_button(mut v: ui.View<Msg>, key: str, symbol: str, c: Palette, cmd: Cmd) {
+    foot_button(mut v, key, c, .Fixed(36.0), .Run { cmd }) { mut v =>
+        v.system_symbol("icon", symbol, 28.0, 14.0, 0, .Color { color: c.label })
+    }
+}
+
+priv fn text_button(mut v: ui.View<Msg>, key: str, label: str, c: Palette, move msg: Msg) {
+    let ink = v.style(ui.Style { color: .Some(c.label), font: ui.Font.sized(12.0, ui.FACE_REGULAR), pad: ui.Insets.xy(9.0, 0.0) })
+    foot_button(mut v, key, c, .Hug, move msg) { mut v => v.text("label", label, ink) }
+}
+
+/// The field at the top of a pop-up.
+priv fn draw_field(s: State, mut v: ui.View<Msg>, c: Palette, symbol: str, hint: str, tail: str) {
+    let font = ui.Font.sized(14.0, ui.FACE_REGULAR)
+    // The field shows its label while it's empty.
+    let ink = if s.query.is_empty() { c.label } else { c.text }
+    let bare = v.style(ui.Style { color: .Some(ink), caret_ink: .Some(c.caret), font, bg: .Some(ui.Color.clear()), border: .Some(ui.Color.clear()), pad: ui.Insets.xy(0.0, 0.0) })
+    let quiet = v.style(ui.Style { color: .Some(c.label), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.row("search", ui.Box { h: .Fixed(44.0), align: .Center, gap: 6.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+        v.system_symbol("glass", symbol, 20.0, 13.0, 0, .Color { color: c.label })
+        v.stack("box", ui.Box { h: .Fixed(18.0) }) { mut v =>
+            v.field("field", hint, s.query, ui.FieldSpec { h: .Fixed(18.0), style: bare }, { move text => .Query { text } })
+            let none = ui.Mods {}
+            v.on_key(.Enter, none, .Run { cmd: .Choose })
+            v.on_key(.Enter, ui.Mods { shift: true }, .Run { cmd: .FindPrev })
+            v.on_key(.Escape, none, .Run { cmd: .Dismiss })
+            v.on_key(.Up, none, .Run { cmd: if s.panel is .Find { .FindPrev } else { .Pick { down: false } } })
+            v.on_key(.Down, none, .Run { cmd: if s.panel is .Find { .FindNext } else { .Pick { down: true } } })
+        }
+        if !tail.is_empty() { v.text("tail", tail, quiet) }
+    }
+}
+
+/// What a click, a move or the wheel does over a pop-up's list.
+priv fn respond_list(s: State, n: u64, e: ui.InputEvent) -> ui.Reply<Msg> {
+    let (row, _) = list_size(s, n)
+    let at = ((e.y + s.roll) / row).to_u64()
+    let inside = e.y >= 0.0 && e.y < e.rect.h && at < n
+    match e.kind {
+        .Down { .. } => .Take
+        .Up { .. } => if inside { .Send(.ChooseRow { at }) } else { .Take }
+        .Move => if inside && at != s.pick { .Send(.Point { at }) } else { .Pass }
+        .Wheel { dy, .. } => .Send(.Roll { dy })
+        _ => .Pass
+    }
+}
+
+/// One line of text in a list row, cut to fit and centred on `y`.
+priv fn row_text(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, font: ui.Font, color: ui.Color) {
+    let h = std.f32.round(font.size_pt * 1.25)
+    let _ = v.paint_text(fit(mut v, text, font, w), ui.PaintText { at: ui.Rect.new(x, std.f32.round(y - h / 2.0), w, h), color, font })
+}
+
+/// The open pop-up's rows, painted in place so the list can follow the picked one. `w` is its width.
+priv fn paint_list(s: State, mut v: ui.View<Msg>, c: Palette, w: f32, roll: f32) {
+    let strong = ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+    let plain = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let small = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let right = ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right)
+    let notes = s.panel is .Notes
+    let list = if notes { [] } else { actions(s) }
+    let n = if notes { s.rows.len() } else { list.len() }
+    let (row, tall) = list_size(s, n)
+    let first = (roll / row).to_u64()
+    let last = std.num.min(((roll + tall) / row).to_u64() + 1, n)
+    for i in first..last {
+        let y = i.to_f32() * row - roll
+        if i == s.pick { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(6.0, y, w - 12.0, row), fill: c.pick, radius: 8.0 }) }
+        if !notes {
+            let a = list[i]
+            row_text(mut v, a.name, 16.0, y + row / 2.0, w - 110.0, plain, c.text)
+            let mark = if a.on == .Some(true) { "✓  ${a.keys}" } else { a.keys.clone() }
+            row_text(mut v, mark.trim().clone(), w - 106.0, y + row / 2.0, 90.0, right, c.label)
+            continue
+        }
+        let k = s.rows[i]
+        // A pinned note shows the key that opens it.
+        let pin = s.pin_key(k.path)
+        let when = if k.path == s.path { "Open" } else if !pin.is_empty() { pin } else { k.when.clone() }
+        let room = w - 32.0 - v.measure_text(when, small) - 14.0
+        row_text(mut v, if k.title.is_empty() { "Untitled" } else { k.title.clone() }, 16.0, y + 15.5, room, strong, c.text)
+        row_text(mut v, if k.preview.is_empty() { "No more text" } else { k.preview.clone() }, 16.0, y + 33.0, room, small, c.label)
+        row_text(mut v, when, w - 106.0, y + row / 2.0, 90.0, right, c.label)
+    }
+}
+
+/// The picked row in words, for a screen reader.
+priv fn picked_name(s: State) -> str {
+    if s.panel is .Notes { return if s.pick < s.rows.len() { s.rows[s.pick].title.clone() } else { "" } }
+    let list = actions(s)
+    if s.pick < list.len() { list[s.pick].name.clone() } else { "" }
+}
+
+/// The open pop-up, over the note.
+priv fn draw_panel(s: State, mut v: ui.View<Msg>, c: Palette) {
+    let room = s.page_w()
+    let find = s.panel is .Find
+    let w = std.f32.min(room - 24.0, if find { 320.0 } else { 440.0 })
+    let over = v.style(ui.Style { overlay: true, blocks_input: !find })
+    let card = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(c.card), radius: 12.0, border_w: 1.0, border: .Some(c.rule)
+        shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: if s.light { 0.18 } else { 0.5 }, clip_children: true
+    })
+    let line = v.style(ui.Style { bg: .Some(c.rule) })
+    let quiet = v.style(ui.Style { color: .Some(c.label), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.col("over", ui.Box { h: if find { .Hug } else { .Fill }, align: .Center, pad: ui.Insets { left: s.side_w(), top: BAR - 6.0, right: 0.0, bottom: 0.0 }, style: over }) { mut v =>
+        if !find { v.on_click(.Run { cmd: .Dismiss }) }
+        v.col("card", ui.Box { w: .Fixed(w), style: card }) { mut v =>
+            v.on_click(.Nothing)
+            if find {
+                let tail = if s.query.is_empty() { "" } else { match_label(s, s.laid.marks) }
+                draw_field(s, mut v, c, "magnifyingglass", "Find in note", tail)
+            } else {
+                let notes = s.panel is .Notes
+                let n: u64 = if notes { s.rows.len() } else { actions(s).len() }
+                if notes { draw_field(s, mut v, c, "magnifyingglass", "Search notes", "") } else { draw_field(s, mut v, c, "command", if s.panel is .Themes { "Search themes" } else { "Search actions" }, "") }
+                v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
+                if n == 0 {
+                    let words = if s.panel is .Themes { "No themes match" } else if !notes { "No actions match" } else if s.query.trim().is_empty() { "No notes yet" } else { "No matches. Return starts a note called “${s.query.trim()}”" }
+                    v.row("none", ui.Box { h: .Fixed(52.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                        v.text("t", fit(mut v, words, ui.Font.sized(12.0, ui.FACE_REGULAR), w - 32.0), quiet)
+                    }
+                } else {
+                    let (_, tall) = list_size(s, n)
+                    let clip = v.style(ui.Style { clip_children: true })
+                    let roll = v.spring("roll", s.roll, if s.roll_glide { ui.motion.SWIFT } else { DIRECT })
+                    v.rect("gap", ui.Box { h: .Fixed(6.0) })
+                    v.stack("list", ui.Box { h: .Fixed(tall), style: clip }) { mut v =>
+                        v.describe(ui.SELECTED, picked_name(s))
+                        paint_list(s, mut v, c, w, roll)
+                        v.space()
+                    }
+                    v.on_input { move e => respond_list(s, n, e) }
+                    v.rect("end", ui.Box { h: .Fixed(6.0) })
+                }
+            }
+        }
+    }
+}
+
+/// What a screen reader is told the page holds: all of it, or what's in view of a very long note.
+priv fn spoken(s: State) -> str {
+    let n = s.laid.page.rows.len()
+    if s.buf.text.len() <= 16_384 || s.laid.rev != s.buf.rev || n == 0 { return s.buf.text.clone() }
+    if s.mode is .Read && s.leaf.rev == s.buf.rev {
+        let k = s.leaf.sheet.lines
+        return s.buf.text[k[s.leaf.rows.line_at_y(s.read - TOP)].plan.start..k[s.leaf.rows.line_at_y(s.read + s.h - TOP)].plan.end].clone()
+    }
+    let g = s.metrics()
+    let first = std.num.min(row_for(s.laid.cards, g.line, s.scroll - TOP), n - 1)
+    let last = std.num.min(row_for(s.laid.cards, g.line, s.scroll + s.h - TOP) + 1, n - 1)
+    s.buf.text[s.laid.page.rows[first].start..s.laid.page.rows[last].end].clone()
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let c = palette(s.light)
+    let leaf = leaf_palette(s)
+    let scroll = v.spring("scroll", s.scroll, if s.glide { ui.motion.GLIDE } else { DIRECT })
+    let read = v.spring("read", s.read, if s.glide { ui.motion.GLIDE } else { DIRECT })
+    let caret = v.spring("caret", if s.caret_on { 1.0 } else { 0.0 }, ui.motion.LEAD)
+    let chrome = v.spring("chrome", if s.chrome { 1.0 } else { 0.0 }, ui.motion.SETTLE)
+    let dimmed = v.spring("dimmed", if s.focus is .Off || s.buf.has_selection() { 0.0 } else { 1.0 }, ui.motion.SETTLE)
+    let slid = v.spring("sidebar", s.side_w(), if s.side_slides { ui.motion.SETTLE } else { DIRECT })
+    let side = if s.side_slides { std.f32.round(slid) } else { s.side_w() }
+    // A window that just changed size is still drawn once at its old width, so go by ours.
+    let room = s.w - side
+    let at = panes(s.mode, room)
+    let g = geo(at.source, v.height(), s.size)
+    v.key(.Hotkey { id: SUMMON }, ui.Mods {}, .Summon)
+    v.key(.Hotkey { id: SWABBED }, ui.Mods {}, .Swabbed)
+    v.key(.Hotkey { id: DROPPED }, ui.Mods {}, .Dropped)
+    v.key(.Hotkey { id: THUMBNAIL_READY }, ui.Mods {}, .ThumbnailReady)
+    // These also work while a pop-up's field has the keyboard.
+    for ch in SHORTCUTS {
+        let key = ui.KeyIn.Char { ch }
+        if command(key, ui.Mods { cmd: true }) is .Some(cmd) { v.key(key, ui.Mods { cmd: true }, .Run { cmd }) }
+    }
+    let root = v.style(ui.Style { bg: .Some(c.bg) })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            if side > 0.0 { draw_sidebar(s, mut v, c, side) }
+            let clip = v.style(ui.Style { clip_children: true })
+            v.stack("page", ui.Box { w: .Fixed(room), h: .Fill, style: clip }) { mut v =>
+                v.describe(0, spoken(s))
+                v.row("panes", ui.Box { h: .Fill }) { mut v =>
+                    let paper = v.style(ui.Style { clip_children: true, bg: .Some(c.bg) })
+                    let sheet = v.style(ui.Style { clip_children: true, bg: .Some(leaf.bg) })
+                    if !(s.mode is .Read) {
+                        v.stack("source", ui.Box { w: .Fixed(at.source), h: .Fill, style: paper }) { mut v =>
+                            // Mid-animation and mid-composition the kept layout doesn't fit, so work out this frame's.
+                            if s.compose.is_empty() && s.laid.rev == s.buf.rev && s.laid.cols == g.cols && s.laid.hang == g.hang {
+                                paint_page(s, mut v, s.buf.text, s.laid.page, s.laid.cards, g, c, scroll, caret, dimmed)
+                            } else {
+                                let text = shown(s)
+                                let p = chum.flow.page(text, g.cols, g.hang)
+                                let cards = layout_cards(s, text, p, g)
+                                paint_page(s, mut v, text, p, cards, g, c, scroll, caret, dimmed)
+                            }
+                            draw_edges(mut v, c)
+                        }
+                    }
+                    if !(s.mode is .Write) {
+                        v.stack("read", ui.Box { w: .Fixed(at.read), h: .Fill, style: sheet }) { mut v =>
+                            let h = v.height()
+                            if s.leaf.rows.width == at.read {
+                                paint_leaf(s, mut v, s.leaf.rows, h, leaf, read, caret)
+                            } else {
+                                paint_leaf(s, mut v, s.leaf.sheet.rows(at.read, s.file_heights(at.read)), h, leaf, read, caret)
+                            }
+                            draw_edges(mut v, leaf)
+                        }
+                    }
+                }
+                v.col("frame", ui.Box { h: .Fill }) { mut v => draw_frame(s, mut v, if s.mode is .Read { leaf } else { c }, chrome) }
+            }
+            v.on_input { move e => respond(s, e) }
+        }
+        if !(s.panel is .None) { draw_panel(s, mut v, c) }
+    }
+}
+
+/// Keys that work with Command even while a pop-up has the keyboard.
+priv const SHORTCUTS: [u32; 7] = ['f', 'g', 'k', 'n', 'p', 'r', 't']
+
+/// Fades text out as it scrolls under the title and footer.
+priv fn draw_edges(mut v: ui.View<Msg>, c: Palette) {
+    let solid = v.style(ui.Style { bg: .Some(c.bg) })
+    let clear = c.bg.with_alpha(0.0)
+    let above = v.style(ui.Style { gradient: .Some(ui.Gradient { from: c.bg, to: clear, vertical: true }) })
+    let below = v.style(ui.Style { gradient: .Some(ui.Gradient { from: clear, to: c.bg, vertical: true }) })
+    v.col("edges", ui.Box { h: .Fill }) { mut v =>
+        v.rect("top", ui.Box { h: .Fixed(BAR), style: solid })
+        v.rect("above", ui.Box { h: .Fixed(FADE), style: above })
+        v.space()
+        v.rect("below", ui.Box { h: .Fixed(FADE), style: below })
+        v.rect("bottom", ui.Box { h: .Fixed(FOOT), style: solid })
+    }
+}
+
+/// The title and footer, which fade while you type.
+priv fn draw_frame(s: State, mut v: ui.View<Msg>, c: Palette, chrome: f32) {
+    let fade = v.style(ui.Style { opacity: chrome })
+    let name = v.style(ui.Style { color: .Some(c.label), font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center), opacity: chrome })
+    let small = ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), pad: ui.Insets.xy(6.0, 0.0) }
+    let label = v.style(ui.Style { color: .Some(c.label), ..small })
+    let warn = v.style(ui.Style { color: .Some(c.warn), ..small })
+    v.row("bar", ui.Box { h: .Fixed(BAR), align: .Center, justify: .Center }) { mut v =>
+        let (title, _) = chum.library.summary(s.buf.text)
+        let shown = if title.is_empty() { "New note" } else { title }
+        v.text("title", fit(mut v, shown, ui.Font.sized(13.0, ui.FACE_MEDIUM), 280.0), name)
+    }
+    v.space()
+    v.row("foot", ui.Box { h: .Fixed(FOOT) }) { mut v =>
+        v.row("tools", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: fade }) { mut v =>
+            icon_button(mut v, "sidebar", "sidebar.left", c, .Sidebar)
+            // The narrowest notes only have room for one of these.
+            if s.page_w() >= 440.0 { icon_button(mut v, "notes", "list.bullet", c, .Open { panel: .Notes }) }
+            icon_button(mut v, "new", "square.and.pencil", c, .New)
+            icon_button(mut v, "attach", "paperclip", c, .Attach)
+            icon_button(mut v, "actions", "command", c, .Open { panel: .Actions })
+            icon_button(mut v, "preview", if s.mode is .Write { "book" } else { "pencil" }, c, .Render)
+            // One line of room to the right: a problem, a chance to undo, or what a button does.
+            let at = v.scope_id()
+            if !s.error.is_empty() {
+                v.text("error", s.error, warn)
+            } else if s.notice is .Some(n) {
+                v.text("notice", n.text, label)
+                if n.undo is .Some(_) { text_button(mut v, "undo", "Undo", c, .Restore) }
+            } else if v.hover_within(at.child("sidebar")) {
+                v.text("tip", if s.sidebar { "Hide sidebar  ⌃⌘S" } else { "Show sidebar  ⌃⌘S" }, label)
+            } else if v.hover_within(at.child("notes")) {
+                v.text("tip", "Browse notes  ⌘P", label)
+            } else if v.hover_within(at.child("new")) {
+                v.text("tip", "New note  ⌘N", label)
+            } else if v.hover_within(at.child("attach")) {
+                v.text("tip", "Attach  ⇧⌘A", label)
+            } else if v.hover_within(at.child("actions")) {
+                v.text("tip", "All actions  ⌘K", label)
+            } else if v.hover_within(at.child("preview")) {
+                v.text("tip", if s.mode is .Write { "Preview  ⌘R" } else { "Markdown  ⌘R" }, label)
+            } else if v.hover_within(at.child("theme")) {
+                v.text("tip", "Theme", label)
+            } else if v.hover_within(at.child("beside")) {
+                v.text("tip", if s.mode is .Split { "Preview only  ⇧⌘R" } else { "Side by side  ⇧⌘R" }, label)
+            } else if v.hover_within(at.child("focus")) {
+                v.text("tip", "Dim the rest  ⌘D", label)
+            } else if s.selected_card() is .Some(_) {
+                v.text("tip", "Space to preview", label)
+            }
+            v.space()
+            let hint = s.notice is .Some(_) || !s.error.is_empty() || s.selected_card() is .Some(_) || v.hover_within(at.child("sidebar")) || v.hover_within(at.child("notes")) || v.hover_within(at.child("new")) || v.hover_within(at.child("attach")) || v.hover_within(at.child("actions")) || v.hover_within(at.child("preview")) || v.hover_within(at.child("theme")) || v.hover_within(at.child("beside")) || v.hover_within(at.child("focus"))
+            if hint && s.page_w() < 480.0 { return }
+            if !(s.mode is .Write) {
+                text_button(mut v, "theme", s.theme.name(), c, .Run { cmd: .Open { panel: .Themes } })
+                if s.page_w() >= 420.0 { text_button(mut v, "beside", if s.mode is .Split { "Split" } else { "Full" }, c, .Run { cmd: .Beside }) }
+            }
+            if !(s.mode is .Read) {
+                let mode = if s.page_w() < 380.0 { "Focus" } else { match s.focus { .Off => "Focus", .Sentence => "Sentence", .Paragraph => "Paragraph" } }
+                text_button(mut v, "focus", mode, c, .Run { cmd: .Focus })
+            }
+            if s.needle.is_empty() {
+                text_button(mut v, "count", count_label(s), c, .NextCount)
+            } else {
+                text_button(mut v, "matches", match_label(s, s.laid.marks), c, .Run { cmd: .FindNext })
+            }
+        }
+    }
+}
+
+/// A file or image at its actual scroll position. All targets use the same
+/// geometry as the editor, so the image never covers text or the find bar.
+priv fn paint_card(s: State, mut v: ui.View<Msg>, card: Card, g: Geo, c: Palette, y: f32, selected: bool, dimmed: f32) {
+    let x = g.left
+    let w = column(g)
+    let file = s.files.get(card.link.name) ?? FileInfo {}
+    let missing = file.checked && !file.present
+    let photo = card.photo > 0.0
+    let fill = if selected { if s.focused { c.select } else { c.pick } } else { c.card }
+    let edge = if selected { c.caret } else { c.rule }
+    let ink = c.text.mix_srgb(c.label, dimmed)
+    let quiet = if missing { c.warn } else { c.label }
+    let alpha = 1.0 - 0.45 * dimmed
+    let label = if !file.checked { "Loading…" } else if missing { "File missing" }
+        else if card.link.image && file.decoded && file.texture == 0 { "Preview unavailable" }
+        else { chum.media.size(file.bytes) }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y + 4.0, w, card.height - 8.0),
+        fill: fill.with_alpha(alpha), border_color: edge, border_w: if selected { 1.5 } else { 1.0 }, radius: 10.0 })
+    let title = ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    let subtitle = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let center = if photo { y + card.height - 20.0 } else { y + card.height * 0.5 }
+    if photo {
+        let at = std.f32.round(x + (w - card.w) * 0.5)
+        if file.texture == 0 {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at, y + 10.0, card.w, card.photo), fill: c.hover, radius: 5.0 })
+        }
+        let sub = v.measure_text(label, subtitle)
+        row_text(mut v, card.link.label, x + 12.0, center, w - 36.0 - sub, title, ink)
+        row_text(mut v, label, x + w - 12.0 - sub, center, sub + 2.0, subtitle, quiet)
+    } else {
+        row_text(mut v, card.link.label, x + 46.0, center - 8.0, w - 58.0, title, ink)
+        row_text(mut v, label, x + 46.0, center + 9.0, w - 58.0, subtitle, quiet)
+    }
+}
+
+// Blood attaches paint marks to the most recent node. Emit decorative
+// children only once every text row, selection and caret has been painted.
+priv fn card_nodes(s: State, mut v: ui.View<Msg>, card: Card, g: Geo, c: Palette, y: f32, dimmed: f32) {
+    let x = g.left
+    let w = column(g)
+    let file = s.files.get(card.link.name) ?? FileInfo {}
+    let missing = file.checked && !file.present
+    let quiet = if missing { c.warn } else { c.label }
+    let alpha = 1.0 - 0.45 * dimmed
+    let photo = card.photo > 0.0
+    let center = if photo { y + card.height - 20.0 } else { y + card.height * 0.5 }
+    if photo {
+        let at = std.f32.round(x + (w - card.w) * 0.5)
+        let bottom = y + 10.0 + card.photo
+        if file.texture != 0 && bottom > BAR {
+            // Insets clamp negative values. Aligning to the bottom instead
+            // lets the photo scroll off the top without covering its label.
+            let pad = ui.Insets { left: at, top: 0.0, right: 0.0, bottom: 0.0 }
+            let img = ui.ImageId { raw: file.texture }
+            let clip = v.style(ui.Style { radius: 5.0, clip_children: true, opacity: alpha })
+            v.row_at("photo", card.row, ui.Box { w: .Hug, h: .Fixed(bottom), align: .End, pad }) { mut v =>
+                v.stack("crop", ui.Box { w: .Fixed(card.w), h: .Fixed(card.photo), style: clip }) { mut v =>
+                    v.image("image", ui.Size { w: card.w, h: card.photo }, img)
+                    v.describe(0, "Image, ${card.link.label}")
+                }
+            }
+        }
+    } else {
+        let label = if missing { "File missing" } else { chum.media.size(file.bytes) }
+        let pad = ui.Insets { left: x + 10.0, top: center - 14.0, right: 0.0, bottom: 0.0 }
+        let symbol = if missing { "exclamationmark.triangle" } else if card.link.image { "photo" }
+            else if card.link.name.ends_with(".pdf") { "doc.richtext" }
+            else if card.link.name.ends_with(".zip") { "doc.zipper" } else { "doc" }
+        v.stack_at("file", card.row, ui.Box { w: .Hug, h: .Hug, pad }) { mut v =>
+            v.system_symbol("kind", symbol, 28.0, 19.0, 0, .Color { color: quiet })
+            v.describe(0, "${card.link.label}, $label")
+        }
+    }
+}

@@ -1,0 +1,37 @@
+namespace chum.proof
+
+priv fn words(text: str) -> Vec<str> needs { chum.Mac } {
+    let p = chum.flow.page(text, 1000, 0)
+    let out: Vec<str> = []
+    for q in p.paras { for t in check(text, q) { out.push(text[t.lo..t.hi].clone()) } }
+    out
+}
+
+test "only prose is checked, and offsets survive accents and emoji" {
+    provide { chum.Mac } {
+        assert words("I beleive café 👩‍👧 is **evry** good word.") == ["beleive", "evry"]
+        assert words("Run `beleive` or [see this](https://beleive.evry/zzqx)") == []
+        assert words("```\nbeleive\n```\n# A definately big heading") == ["definately"]
+        assert words("") == []
+        assert words("- [ ] Plain yoghurt") == []
+    }
+}
+
+test "marks move with the text and a changed word loses its mark" {
+    let spans = [chum.edit.Span { lo: 2, hi: 5 }, chum.edit.Span { lo: 10, hi: 14 }]
+    let v: Vec<chum.edit.Span> = [spans[0], spans[1]]
+    shift(mut v, chum.edit.Splice { at: 7, cut: 1, add: 3 })
+    assert v == [chum.edit.Span { lo: 2, hi: 5 }, chum.edit.Span { lo: 12, hi: 16 }]
+    shift(mut v, chum.edit.Splice { at: 5, cut: 0, add: 1 })
+    assert v == [chum.edit.Span { lo: 13, hi: 17 }]
+}
+
+test "fixes come in the paragraph's language" {
+    provide { chum.Mac } {
+        let out: [u8; 256] = [0; 256]
+        let text = "I beleive it opens everywhere."
+        let n = chum.Mac.guesses(text, 2, 9, mut out)
+        let first = std.text.from_utf8_lossy(out[0..n]).split("\n")
+        assert first[0] == "believe"
+    }
+}

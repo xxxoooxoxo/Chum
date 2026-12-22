@@ -1,0 +1,19 @@
+namespace chum.find
+
+test "matches ignore case, in any alphabet" {
+    assert all("Milk, milk and MILKSHAKE", "milk").len() == 3
+    assert all("CAFÉ au café", "café").len() == 2
+    assert all("aaaa", "aa").len() == 2
+    assert all("anything", "").is_empty()
+    assert first("one two", "TWO", 0) == .Some(chum.edit.Span { lo: 4, hi: 7 })
+    assert first("one two", "two", 5) is .None
+}
+
+test "stepping goes round both ends" {
+    let m = all("x..x..x", "x")
+    assert step(m, chum.edit.Span { lo: 0, hi: 1 }, false) == .Some(m[1])
+    assert step(m, chum.edit.Span { lo: 6, hi: 7 }, false) == .Some(m[0])
+    assert step(m, chum.edit.Span { lo: 0, hi: 1 }, true) == .Some(m[2])
+    assert step(m, chum.edit.Span { lo: 6, hi: 7 }, true) == .Some(m[1])
+    assert step([], chum.edit.Span { lo: 0, hi: 0 }, false) is .None
+}

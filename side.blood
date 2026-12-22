@@ -1,0 +1,116 @@
+/// The notes sidebar: every note, a click away, beside the one that's open.
+namespace chum.app
+
+pub const SIDE: f32 = 248.0
+/// How much of the list to make room for beside a short note, and the gap between its rows.
+priv const SIDE_H: f32 = 360.0
+priv const SIDE_GAP: f32 = 2.0
+
+fn State.side_w(s: State) -> f32 { if s.sidebar { SIDE } else { 0.0 } }
+
+/// How wide the note's own part of the window is.
+fn State.page_w(s: State) -> f32 { s.w - s.side_w() }
+
+/// The narrowest the window may be. News that the window grew comes a frame late, but a new least
+/// width counts at once, so until then this is the width it grew to.
+fn State.min_w(s: State) -> f32 { if s.grown { s.w } else { MIN_W + s.side_w() } }
+
+/// The least height that shows a useful stretch of the list.
+fn State.side_h(s: State) -> f32 {
+    if !s.sidebar { return 0.0 }
+    let rows = s.notes.len() + (if s.is_listed() { 0 } else { 1 })
+    std.f32.min(SIDE_H, BAR + rows.to_f32() * (NOTE_ROW + SIDE_GAP) + 10.0)
+}
+
+/// Whether the open note has been saved, and so is among the others.
+fn State.is_listed(s: State) -> bool {
+    for n in s.notes { if n.path == s.path { return true } }
+    false
+}
+
+/// Makes the window `w` points wide, holding still the point `hold` of the way across it. Returns
+/// how much wider it got.
+fn State.widen(mut s: State, w: f32, hold: f32) -> f32 needs { chum.Mac } {
+    let got = chum.Mac.widen(w, hold)
+    if got == 0.0 { return 0.0 }
+    let more = got - s.w
+    s.grown = more > 0.0
+    s.w = got
+    more
+}
+
+/// Shows or hides the sidebar. The window makes the room to its left where it can, so the note
+/// stays where it is on the screen.
+fn State.toggle_sidebar(mut s: State) needs { ui.WindowHost, chum.Mac, std.sys.Fs } {
+    let more = if s.sidebar && s.side_room == 0.0 { 0.0 } else { s.widen(if s.sidebar { s.w - s.side_room } else { s.w + SIDE }, 1.0) }
+    s.turn_sidebar(more)
+    s.remember()
+}
+
+/// Turns the sidebar on or off in a window that just got `more` points wider.
+fn State.turn_sidebar(mut s: State, more: f32) needs { ui.WindowHost } {
+    s.hold()
+    s.sidebar = !s.sidebar
+    if s.sidebar { s.side_room = more }
+    // It only slides when the note has to make the room.
+    s.side_slides = more == 0.0
+    s.chrome = true
+    s.lay()
+    s.typeset()
+    s.catch_up()
+}
+
+/// The sidebar's surface, and its hovered and chosen rows.
+priv fn side_colors(light: bool) -> (ui.Color, ui.Color, ui.Color) {
+    if light { (rgb(0xf0f0f0), rgb(0xe8e8e8), rgb(0xdfdfdf)) } else { (rgb(0x151515), rgb(0x202020), rgb(0x2c2c2c)) }
+}
+
+/// The sidebar, `w` points of which show.
+priv fn draw_sidebar(s: State, mut v: ui.View<Msg>, c: Palette, w: f32) {
+    let shelf = v.style(ui.Style { bg: .Some(side_colors(s.light).0), clip_children: true })
+    let edge = v.style(ui.Style { bg: .Some(c.rule) })
+    v.row("side", ui.Box { w: .Fixed(w - 1.0), h: .Fill, style: shelf }) { mut v =>
+        v.col("inside", ui.Box { w: .Fixed(SIDE - 1.0), h: .Fill, pad: ui.Insets { left: 10.0, top: BAR, right: 10.0, bottom: 0.0 } }) { mut v =>
+            // Everything a row shows or does. While it's the same, the last frame's rows are kept.
+            let same = ui.key("${s.listed} ${s.light} ${s.path} ${std.text.join(s.pins, "/")}").bits
+            v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+                v.col_rev("rows", same, ui.Box { gap: SIDE_GAP, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 } }) { mut v => draw_side_rows(s, mut v, c) }
+            }
+        }
+    }
+    // A click that isn't on a note leaves the keyboard with the text.
+    v.on_input { move e => if e.kind is .Down { .. } { .Send(.Nothing) } else { .Pass } }
+    v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
+}
+
+/// The sidebar's rows: a note that isn't saved yet, then pinned ones, then the newest.
+priv fn draw_side_rows(s: State, mut v: ui.View<Msg>, c: Palette) {
+    if !s.is_listed() { draw_side_row(s, mut v, c, chum.library.unsaved(s.path)) }
+    for n in s.in_order(s.notes) { draw_side_row(s, mut v, c, n) }
+}
+
+priv fn draw_side_row(s: State, mut v: ui.View<Msg>, c: Palette, n: chum.library.Note) {
+    let open = n.path == s.path
+    let strong = ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+    let small = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let title = v.style(ui.Style { color: .Some(c.text), font: strong })
+    let quiet = v.style(ui.Style { color: .Some(c.label), font: small })
+    let (_, hover, pick) = side_colors(s.light)
+    let row = v.style(ui.Style {
+        radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), transition: .Snap
+        bg: .Some(if open { pick } else { pick.with_alpha(0.0) }), hover_bg: .Some(if open { pick } else { hover }), pressed_bg: .Some(pick)
+    })
+    let room = SIDE - 41.0
+    v.col(n.path, ui.Box { h: .Fixed(NOTE_ROW), gap: 2.0, justify: .Center, style: row }) { mut v =>
+        v.on_click(.OpenNote { path: n.path.clone() })
+        v.describe(if open { ui.SELECTED } else { 0 }, "")
+        let pin = s.pin_key(n.path)
+        v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let taken = if pin.is_empty() { 0.0 } else { v.measure_text(pin, small) + 9.0 }
+            v.text("title", fit(mut v, if n.title.is_empty() { "Untitled" } else { n.title.clone() }, strong, room - taken), title)
+            if !pin.is_empty() { v.space(); v.text("pin", pin, quiet) }
+        }
+        let line = if n.preview.is_empty() { n.when.clone() } else { "${n.when}  ${n.preview}" }
+        v.text("line", fit(mut v, line, small, room), quiet)
+    }
+}

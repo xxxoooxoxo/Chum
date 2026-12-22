@@ -1,0 +1,151 @@
+namespace chum.sheet
+
+const DAY: str = "# Trip *plan*\n\nPack **light**, see [the map](https://a.b/c) and `run`.\nSecond line.\n\n- [ ] Book ferry\n- [x] Call Sam\n  about the van\n  - nested\n\n3. three\n3. four\n\n> quoted *words*\n> again\n\n```swift\nlet a = 1\n```\n\n| Item | Cost |\n| --- | ---: |\n| Tea | 3 |\n| A \\| B | **12** |\n\n---\n[Map.pdf](Attachments/Map.pdf)\nEnd 👩‍👧 日本語"
+
+/// A page measured without a window, so every letter is the same width.
+priv fn set(text: str, caret: Option<u64>, theme: chum.theme.Theme) -> Sheet needs { ui.WindowHost } {
+    let s = Sheet {}
+    s.set(text, chum.flow.page(text, 60, 0).paras, caret, theme, 16.0, 0)
+    s
+}
+
+/// The words of line `i` as they'd be read, with what's hidden left out.
+priv fn seen(s: Sheet, i: u64) -> str {
+    let out: str = ""
+    let l = s.lines[i]
+    for r in l.runs { out.push(s.text[l.plan.start + r.lo..l.plan.start + r.hi]) }
+    out
+}
+
+test "every line knows what it is" {
+    let p = plan(DAY, chum.flow.page(DAY, 60, 0).paras, .None)
+    assert p[0].kind == .Heading { level: 1 } && p[0].lead == 2
+    assert p[1].kind is .Blank && p[2].kind is .Text
+    assert p[5].bullet == .Box { done: false } && p[6].bullet == .Box { done: true } && p[5].depth == 1
+    // The line under an item belongs to it, and loses its indent.
+    assert p[7].kind is .Text && p[7].depth == 1 && p[7].lead == 2 && p[7].bullet is .None
+    assert p[8].depth == 2 && p[8].bullet is .Dot
+    assert p[10].bullet == .Number { n: 3 } && p[11].bullet == .Number { n: 4 }
+    assert p[13].kind is .Quote && p[14].kind is .Quote
+    assert p[16].kind is .Fence && p[16].opens && p[17].kind is .Code && p[18].kind is .Fence && !p[18].opens
+    assert p[20].kind is .Cells && p[20].opens && p[21].kind is .Dashes && p[22].kind is .Cells && p[23].kind is .Cells
+    assert p[25].kind is .Rule && p[26].kind is .File && p[27].kind is .Text
+}
+
+test "a table needs its dashes, and escaped bars stay in their cell" {
+    let row = "| a \\| b |  | `c` |"
+    let c = cells(row)
+    assert c.len() == 3 && row[c[0].lo..c[0].hi] == "a \\| b" && c[1].lo == c[1].hi && row[c[2].lo..c[2].hi] == "`c`"
+    assert cells("a | b").len() == 2
+    for text in ["a | b\nc | d", "a | b\n---", "a | b | c\n--- | ---"] {
+        for q in plan(text, chum.flow.page(text, 60, 0).paras, .None) { assert !(q.kind is .Cells | .Dashes) }
+    }
+}
+
+test "marks are hidden until the caret touches them" {
+    provide { ui.WindowHost } {
+        let s = set(DAY, .None, .Sans)
+        assert seen(s, 0) == "Trip plan"
+        assert seen(s, 2) == "Pack light, see the map and run."
+        assert seen(s, 13) == "quoted words" && seen(s, 17) == "let a = 1" && seen(s, 16) == "" && seen(s, 25) == ""
+        assert seen(s, 23) == "A | B12"
+        let bold = DAY.find("**light")?
+        let near = set(DAY, .Some(bold + 4), .Sans)
+        assert seen(near, 2) == "Pack **light**, see the map and run."
+        // Just past the closing marks still counts, so they can be deleted.
+        assert seen(set(DAY, .Some(bold + 9), .Sans), 2) == "Pack **light**, see the map and run."
+        assert seen(set(DAY, .Some(bold + 10), .Sans), 2) == "Pack light, see the map and run."
+        assert seen(set(DAY, .Some(DAY.find("the map")? + 2), .Sans), 2) == "Pack light, see [the map](https://a.b/c) and run."
+        // Heading marks never come back; blocks that can't be edited as they look do.
+        assert seen(set(DAY, .Some(3), .Sans), 0) == "Trip *plan*".replace("*", "")
+        let table = set(DAY, .Some(DAY.find("Tea")?), .Sans)
+        assert seen(table, 21) == "| --- | ---: |" && table.lines[23].plan.raw
+        assert seen(set(DAY, .Some(DAY.find("let a")?), .Sans), 16) == "```swift"
+        assert seen(set(DAY, .Some(DAY.find("\n---\n")? + 2), .Sans), 25) == "---"
+    }
+}
+
+test "rows fill the page in order and every place the caret can go comes back from a click" {
+    provide { ui.WindowHost } {
+        for theme in chum.theme.ALL {
+            for width in [240.0f32, 420.0, 900.0] {
+                for caret in [Option<u64>.None, .Some(DAY.find("light")?), .Some(DAY.find("Tea")?), .Some(DAY.find("\n\n- [")? + 1)] {
+                    let s = set(DAY, caret, theme)
+                    let r = s.rows(width, [62.0])
+                    assert r.places.len() == s.lines.len()
+                    for i in 1..r.places.len() {
+                        assert r.places[i].top >= r.places[i - 1].top + r.places[i - 1].h - 0.01
+                        assert r.places[i].row > r.places[i - 1].row
+                    }
+                    for i in 0..r.rows.len() {
+                        let k = r.rows[i]
+                        let l = s.lines[k.line]
+                        let used = l.xs[k.hi - l.plan.start] - l.xs[k.lo - l.plan.start]
+                        assert k.x >= 0.0 && k.x + used <= r.col + 40.0
+                        if k.h == 0.0 || l.plan.kind is .File | .Dashes { continue }
+                        let at = k.lo
+                        let stop = r.row_end(s, i)
+                        while at <= stop {
+                            let x = r.x_at(s, i, at)
+                            let back = r.hit(s, x, k.y + k.h / 2.0)
+                            // Hidden marks take no room, so either side of them is the same place.
+                            assert std.f32.abs(r.x_at(s, i, back) - x) < 0.01
+                            assert r.row_at(s, back) == i
+                            if at == stop { break }
+                            at = chum.grid.next(DAY, at).end
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "blank lines are the space between blocks until the caret needs them" {
+    provide { ui.WindowHost } {
+        let text = "one\n\n\n\ntwo\n\n"
+        let away = set(text, .None, .Sans).rows(600.0, [])
+        assert away.places[4].top - away.places[0].h == 27.0
+        // Three blank lines with the caret in them get three lines, 26 points each.
+        let here = set(text, .Some(5), .Sans).rows(600.0, [])
+        assert here.places[4].top - here.places[0].h == 78.0
+        // The end of the note always has somewhere to type.
+        assert away.places[5].h == 26.0 && away.places[6].h == 26.0
+        // One blank line is already as tall as a line, so nothing moves when the caret arrives.
+        let a = set("one\n\ntwo", .None, .Sans).rows(600.0, [])
+        let b = set("one\n\ntwo", .Some(4), .Sans).rows(600.0, [])
+        assert a.places[2].top == b.places[2].top
+    }
+}
+
+/// The next of a fixed run of made-up numbers. Seeded tests can't measure text.
+priv fn roll(mut seed: u64, below: u64) -> u64 {
+    seed = (seed * 48271) % 2147483647
+    seed % below
+}
+
+test "a page updated edit by edit matches one set from scratch" {
+    provide { ui.WindowHost } {
+        let bits: [str; 16] = ["a", " ", "\n", "\n\n", "**", "*", "`", "- ", "> ", "# ", "```\n", "| a | b |\n| - | - |\n| c | d |\n", "x", "[z](u)", "---\n", "1. "]
+        let seed: u64 = 7
+        for _ in 0..30 {
+            let b = chum.edit.Buffer.new(DAY.clone())
+            let live = Sheet {}
+            for _ in 0..50 {
+                b.place(b.text.floor_char_boundary(roll(mut seed, b.text.len() + 1)), false)
+                if roll(mut seed, 3) == 0 { b.place(b.text.floor_char_boundary(roll(mut seed, b.text.len() + 1)), true) }
+                if roll(mut seed, 5) == 0 { b.undo_last() } else { b.paste(bits[roll(mut seed, 16)]) }
+                let caret: Option<u64> = if roll(mut seed, 4) == 0 { .None } else { .Some(b.at) }
+                live.set(b.text, chum.flow.page(b.text, 60, 0).paras, caret, .Quattro, 16.0, 0)
+                let fresh = set(b.text, caret, .Quattro)
+                assert live.lines.len() == fresh.lines.len()
+                for i in 0..live.lines.len() {
+                    assert live.lines[i].plan == fresh.lines[i].plan && live.lines[i].cells == fresh.lines[i].cells
+                    assert live.lines[i].runs == fresh.lines[i].runs && live.lines[i].xs == fresh.lines[i].xs
+                }
+                let files: Vec<f32> = Vec.filled(4, 62.0)
+                assert live.rows(500.0, files).rows == fresh.rows(500.0, files).rows
+            }
+        }
+    }
+}

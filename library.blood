@@ -1,0 +1,157 @@
+/// The notes folder. Each note is one `.md` file; its first line is its title.
+namespace chum.library
+
+pub struct Note {
+    pub path: str
+    pub title: str
+    pub preview: str = ""
+    /// The day it last changed.
+    pub when: str = ""
+    pub text: str = ""
+    priv modified: i64 = 0
+}
+
+/// The title and preview for a note's text.
+pub fn summary(text: str) -> (str, str) {
+    let title: str = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        let line = chum.md.strip(text[at..end].clone())
+        if !line.is_empty() {
+            if !title.is_empty() { return (move title, move line) }
+            title = move line
+        }
+        at = end + 1
+    }
+    (move title, "")
+}
+
+priv fn local(ns: i64) -> std.time.DateTime needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns }
+    std.time.local(t) catch { std.sys.IoError { .. } => std.time.utc(t) }
+}
+
+/// "Today", "Yesterday", a weekday within the last week, or a date.
+priv fn day_name(t: std.time.DateTime, now: std.time.DateTime) -> str {
+    let ago = std.time.days_from_civil(now.date) - std.time.days_from_civil(t.date)
+    if ago <= 0 { return "Today" }
+    if ago == 1 { return "Yesterday" }
+    if ago < 7 { return std.time.weekday_long(std.time.weekday(t.date)) }
+    let day = std.time.format_civil(t, "%e")
+    let out = std.time.format_civil(t, "%b ")
+    out.push(day.trim())
+    if t.date.year != now.date.year { out.push(std.time.format_civil(t, ", %Y")) }
+    out
+}
+
+priv fn describe(path: str, move text: str, modified: i64, now: std.time.DateTime) -> Note needs { std.sys.Clock } {
+    let (title, preview) = summary(text)
+    Note { path: path.clone(), title: move title, preview: move preview, when: day_name(local(modified), now), text: move text, modified }
+}
+
+/// A stand-in for a note that has no file yet.
+pub fn unsaved(path: str) -> Note { Note { path: path.clone(), title: "New note", when: "Saves when you type" } }
+
+/// Every note in `dir`, newest first. Files that can't be read as text are left out. Only files
+/// that changed since `old` was listed are read again.
+pub fn list(dir: str, old: [Note]) -> Vec<Note> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let now = local(std.time.wall_ns())
+    let known: Map<str, u64> = Map.new()
+    for i in 0..old.len() { known.insert(old[i].path.clone(), i) }
+    let out: Vec<Note> = []
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.starts_with(".") || !e.name.ends_with(".md") || e.kind is .Dir { continue }
+        let path = std.path.join(dir, e.name)
+        let modified = std.sys.Fs.stat(path)?.modified.ns
+        if known.lookup(path) is .Some(i) && old[i].modified == modified {
+            out.push(Note { when: day_name(local(modified), now), ..old[i].clone() })
+            continue
+        }
+        let found: Option<str> = try std.sys.Fs.read_text(path)
+        let .Some(text) = found else { continue }
+        out.push(describe(path, move text, modified, now))
+    }
+    out.sort_by { a, b => b.modified.cmp(a.modified) }
+    out
+}
+
+/// Moves the note at `path`, just saved with `text`, to the front of the list.
+pub fn put_first(mut notes: Vec<Note>, path: str, text: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let modified = std.sys.Fs.stat(path)?.modified.ns
+    notes.retain { n => n.path != path }
+    notes.push(describe(path, text.clone(), modified, local(std.time.wall_ns())))
+    notes.sort_by { a, b => b.modified.cmp(a.modified) }
+}
+
+/// The line around a match, cut so the match shows near its start.
+priv fn context(text: str, m: chum.edit.Span) -> str {
+    let line = chum.edit.line_at(text, m.lo)
+    if chum.media.parse(text[line.lo..line.hi]) is .Some(file) { return file.label.clone() }
+    let from = line.lo
+    if m.lo - line.lo > 18 {
+        from = text.floor_char_boundary(m.lo - 12)
+        while from < m.lo && text.byte(from) != ' ' { from += 1 }
+    }
+    let cut = text[from..line.hi].clone()
+    let words = chum.md.strip(cut.trim().clone())
+    if from == line.lo { words } else { "…$words" }
+}
+
+/// The notes that contain `query`, each showing where, or all of them if it's empty. The results
+/// leave out the notes' text.
+pub fn search(notes: [Note], query: str) -> Vec<Note> {
+    let out: Vec<Note> = []
+    for n in notes {
+        if query.is_empty() {
+            out.push(Note { path: n.path.clone(), title: n.title.clone(), preview: n.preview.clone(), when: n.when.clone(), modified: n.modified })
+            continue
+        }
+        let .Some(m) = chum.find.first(n.text, query, 0) else { continue }
+        let preview = context(n.text, m)
+        if preview == n.title { preview = n.preview.clone() }
+        out.push(Note { path: n.path.clone(), title: n.title.clone(), preview: move preview, when: n.when.clone(), modified: n.modified })
+    }
+    out
+}
+
+/// The file name and title of today's note.
+pub fn today() -> (str, str) needs { std.sys.Clock } {
+    let t = local(std.time.wall_ns())
+    let title = std.time.format_civil(t, "%A, %B ")
+    title.push(std.time.format_civil(t, "%e").trim())
+    ("${std.time.format_date(t.date)}.md", move title)
+}
+
+/// A path in `dir` for a new note, named for the current time.
+pub fn fresh_path(dir: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    free_path(dir, std.time.format_civil(local(std.time.wall_ns()), "%Y-%m-%d %H.%M.%S"))
+}
+
+/// `dir/name.md`, or the first numbered variant that isn't taken.
+priv fn free_path(dir: str, name: str) -> str needs { std.sys.Fs } {
+    let path = std.path.join(dir, "$name.md")
+    let n: u64 = 2
+    while std.sys.Fs.exists(path) ?? false {
+        path = std.path.join(dir, "$name $n.md")
+        n += 1
+    }
+    path
+}
+
+pub fn save(dir: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+/// Moves a note to the `Trash` folder inside `dir` and returns its new path. Nothing is ever
+/// deleted outright.
+pub fn trash(dir: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bin = std.path.join(dir, "Trash")
+    std.sys.Fs.make_dir_all(bin)?
+    let from = dir.len() + 1
+    let name = path[from..path.len() - 3].clone()
+    let to = free_path(bin, name)
+    std.sys.Fs.rename(path, to)?
+    to
+}

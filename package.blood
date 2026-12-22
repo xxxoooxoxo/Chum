@@ -1,0 +1,19 @@
+/// Chum: a quiet Markdown notes window. Notes are plain `.md` files.
+Package {
+    name: "chum"
+    version: "0.5.0"
+    entry: "chum.main"
+    ffi: Ffi {
+        symbols: ["chum_mac_*"]
+        macos: Link {
+            c_sources: ["mac.m", "attachments.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "ApplicationServices", "Quartz", "ImageIO", "UniformTypeIdentifiers", "QuartzCore"]
+        }
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

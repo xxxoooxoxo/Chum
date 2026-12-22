@@ -1,0 +1,63 @@
+namespace chum.md
+
+/// Spells styles out: `*` bold, `/` italic, `~` quiet, `` ` `` code.
+priv fn spell(text: str) -> str {
+    let p = chum.flow.page(text, 1000, 0)
+    let inks: Vec<Ink> = []
+    style(text, p.paras[0], mut inks)
+    let out: str = ""
+    let at: u64 = 0
+    for k in inks {
+        assert k.start == at
+        at = k.end
+        out.push("[")
+        if k.bold { out.push("*") }
+        if k.italic { out.push("/") }
+        match k.tone { .Quiet => out.push("~"), .Code => out.push("`"), .Box => out.push("o"), .Text => () }
+        if k.lit { out.push("=") }
+        out.push(" ")
+        out.push(text[k.start..k.end])
+        out.push("]")
+    }
+    assert at == text.len()
+    out
+}
+
+test "emphasis, code and links" {
+    assert spell("a **b** c") == "[ a ][*~ **][* b][*~ **][  c]"
+    assert spell("*i*") == "[/~ *][/ i][/~ *]"
+    assert spell("`x`") == "[~ `][` x][~ `]"
+    assert spell("[t](u) z") == "[~ [][ t][~ ](u)][  z]"
+    assert spell("~~no~~") == "[~ ~~no~~]"
+    assert spell("***b***") == "[*~ **][*/~ *][*/ b][*/~ *][*~ **]"
+    assert spell("*a **b***") == "[/~ *][/ a ][*/~ **][*/ b][*/~ **][/~ *]"
+}
+
+test "highlights" {
+    assert spell("a ==b *c*== d") == "[ a ][~= ==][= b ][/~= *][/= c][/~= *][~= ==][  d]"
+    assert spell("a == b") == "[ a == b]"
+}
+
+test "marks that are not markdown stay text" {
+    for s in ["2 * 3 * 4", "snake_case_name", "a ** b", "**open", "`open", "[x] y", "*"] {
+        assert spell(s) == "[ $s]"
+    }
+}
+
+test "headings, quotes and rules" {
+    assert spell("# Hi") == "[*~ # ][* Hi]"
+    assert spell("> q") == "[~ > ][ q]"
+    assert spell("---") == "[~ ---]"
+    assert spell("é **ü**") == "[ é ][*~ **][* ü][*~ **]"
+}
+
+test "finished tasks go quiet" {
+    assert spell("- [ ] a") == "[~ - ][o [ ]][~  ][ a]"
+    assert spell("- [x] a") == "[~ - ][o [x]][~  a]"
+    assert strip("- [x] Done") == "Done"
+}
+
+test "titles drop their markdown" {
+    assert strip("## A **bold** [plan](https://x.y)") == "A bold plan"
+    assert strip("- [ ] Buy milk") == "Buy milk"
+}

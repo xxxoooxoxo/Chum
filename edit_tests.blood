@@ -1,0 +1,220 @@
+namespace chum.edit
+
+priv fn buffer(marked: str) -> Buffer {
+    // `[` and `|` stand for the anchor and the caret.
+    let clean = marked.replace("|", "")
+    let at = marked.find("|") ?? marked.len()
+    Buffer { text: move clean, anchor: at, at }
+}
+
+priv fn show(b: Buffer) -> str {
+    let s = b.selection()
+    if s.lo == s.hi { "${b.text[..b.at]}|${b.text[b.at..]}" }
+    else { "${b.text[..s.lo]}<${b.text[s.lo..s.hi]}>${b.text[s.hi..]}" }
+}
+
+priv fn wide(b: Buffer) -> chum.flow.Page { chum.flow.page(b.text, 1000, 20) }
+
+test "typing undoes a word at a time and redoes" {
+    let b = Buffer.new("")
+    for s in ["h", "i", " ", "y", "o"] { b.type_text(s) }
+    assert b.text == "hi yo"
+    b.undo_last()
+    assert show(b) == "hi|"
+    b.undo_last()
+    assert show(b) == "|"
+    b.redo_last()
+    b.redo_last()
+    assert show(b) == "hi yo|"
+    b.undo_last()
+    b.type_text("!")
+    b.redo_last()
+    assert show(b) == "hi!|"
+}
+
+test "return continues lists and leaves an empty one" {
+    let b = buffer("- one|")
+    b.newline()
+    assert show(b) == "- one\n- |"
+    b.newline()
+    assert show(b) == "- one\n|"
+    let n = buffer("  9. nine|")
+    n.newline()
+    assert show(n) == "  9. nine\n  10. |"
+    let t = buffer("- [x] done|")
+    t.newline()
+    assert show(t) == "- [x] done\n- [ ] |"
+    let h = buffer("|- one")
+    h.newline()
+    assert show(h) == "\n|- one"
+}
+
+test "deleting by letter, word and line" {
+    let b = buffer("one two 👩‍👧|")
+    let p = wide(b)
+    b.delete(p, .Left)
+    assert show(b) == "one two |"
+    b.delete(wide(b), .WordLeft)
+    assert show(b) == "one |"
+    b.delete(wide(b), .RowStart)
+    assert show(b) == "|"
+    b.delete(wide(b), .Left)
+    assert show(b) == "|"
+    b.undo_last()
+    b.undo_last()
+    b.undo_last()
+    assert b.text == "one two 👩‍👧"
+    let j = buffer("a\n|b")
+    j.delete(wide(j), .RowStart)
+    assert show(j) == "a|b"
+}
+
+test "up and down keep their column through short rows" {
+    let b = buffer("abcdef|\nx\nabcdef")
+    let p = wide(b)
+    b.go(p, .Down, false, 1)
+    assert show(b) == "abcdef\nx|\nabcdef"
+    b.go(p, .Down, false, 1)
+    assert show(b) == "abcdef\nx\nabcdef|"
+    b.go(p, .Up, true, 1)
+    assert show(b) == "abcdef\nx<\nabcdef>"
+    b.go(p, .Left, false, 1)
+    assert show(b) == "abcdef\nx|\nabcdef"
+    b.go(p, .WordRight, false, 1)
+    assert show(b) == "abcdef\nx\nabcdef|"
+}
+
+test "bold toggles on and off" {
+    let b = buffer("a word|")
+    b.select(word_at(b.text, 3))
+    b.toggle_mark("**")
+    assert show(b) == "a **<word>**"
+    b.toggle_mark("**")
+    assert show(b) == "a <word>"
+    let e = buffer("|")
+    e.toggle_mark("*")
+    assert show(e) == "*|*"
+}
+
+test "a task box toggles without moving the caret" {
+    let b = buffer("- [ ] milk|")
+    b.toggle_box(3)
+    assert show(b) == "- [x] milk|"
+    b.toggle_box(3)
+    b.undo_last()
+    assert show(b) == "- [x] milk|"
+}
+
+test "paste normalises line endings and replaces the selection" {
+    let b = buffer("abc|")
+    b.select_all()
+    b.paste("x\r\ny\rz")
+    assert show(b) == "x\ny\nz|"
+    b.undo_last()
+    assert show(b) == "<abc>"
+}
+
+test "words, lines and sentences" {
+    assert count_words("It's 3 o'clock — not *four*.") == 5
+    assert count_words("") == 0
+    let t = "First one. Second, v1.2 here! Third\nNext"
+    assert sentence_at(t, 3) == Span { lo: 0, hi: 11 }
+    assert sentence_at(t, 11) == Span { lo: 11, hi: 30 }
+    assert sentence_at(t, 35) == Span { lo: 30, hi: 35 }
+    assert line_at(t, 38) == Span { lo: 36, hi: 40 }
+    assert word_at("a bc", 4) == Span { lo: 2, hi: 4 }
+}
+
+@tag("seeded")
+test "a page updated edit by edit matches one laid out from scratch" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let b = Buffer.new("# One\n\nSome words that wrap around the end of a short row.\n- item one\n- [ ] two\n\n> quote\nlast")
+    let p = chum.flow.page(b.text, 30, 6)
+    let bits: [str; 10] = ["a", " ", "\n", "\n\n", "- ", "# ", "é", "word word word word", "x\ny\nz", "```\n"]
+    for _ in 0..30 {
+        let rev = b.rev
+        let to = random.pick(b.text.len() + 1)
+        b.place(b.text.floor_char_boundary(to), false)
+        match random.pick(5) {
+            0 => b.undo_last()
+            1 => b.redo_last()
+            2 => { b.place(b.text.floor_char_boundary(random.pick(b.text.len() + 1)), true); b.paste("") }
+            3 => { b.place(b.text.floor_char_boundary(random.pick(b.text.len() + 1)), true); b.paste(bits[random.pick(10)]) }
+            _ => b.paste(bits[random.pick(10)])
+        }
+        if b.rev != rev { p.change(b.text, 30, 6, b.last.at, b.last.cut, b.last.add) }
+        let want = chum.flow.page(b.text, 30, 6)
+        assert p.paras == want.paras
+        assert p.rows == want.rows
+    }
+}
+
+@tag("seeded")
+test "any run of edits undoes back to the start" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let b = Buffer.new("Start — with **some** text.\n- item one\n- item two")
+    let first = b.text.clone()
+    let moves: [Move; 8] = [.Left, .Right, .WordLeft, .WordRight, .Up, .Down, .RowStart, .Bottom]
+    for _ in 0..24 {
+        let p = chum.flow.page(b.text, 30, 4)
+        let m = moves[random.pick(8)]
+        match random.pick(6) {
+            0 => b.go(p, m, true, 3)
+            1 => b.delete(p, m)
+            2 => b.newline()
+            3 => b.toggle_mark("**")
+            4 => b.type_text("é")
+            _ => b.go(p, m, false, 3)
+        }
+        assert b.at <= b.text.len() && b.anchor <= b.text.len()
+        assert b.text.is_char_boundary(b.at) && b.text.is_char_boundary(b.anchor)
+    }
+    for _ in 0..30 { b.undo_last() }
+    assert b.text == first
+}
+
+test "lines take shapes and drop them again" {
+    let b = buffer("milk|")
+    b.shape(.Task)
+    assert show(b) == "- [ ] milk|"
+    b.shape(.Bullet)
+    assert show(b) == "- milk|"
+    b.shape(.Heading { level: 2 })
+    assert show(b) == "## milk|"
+    b.shape(.Heading { level: 2 })
+    assert show(b) == "milk|"
+    b.undo_last()
+    assert b.text == "## milk"
+    let m = buffer("a\n\n- b\nc|")
+    m.select_all()
+    m.shape(.Ordered)
+    assert m.text == "1. a\n\n2. b\n3. c"
+    m.shape(.Ordered)
+    assert m.text == "a\n\nb\nc"
+    let e = buffer("x\n|")
+    e.shape(.Quote)
+    assert show(e) == "x\n> |"
+}
+
+test "links and code blocks" {
+    let p = buffer("plain|")
+    p.select(word_at(p.text, 1))
+    p.link("https://a.b")
+    assert show(p) == "[plain](https://a.b)|"
+    let l = buffer("|")
+    l.link("")
+    assert show(l) == "[|]()"
+    let f = buffer("a|")
+    f.fence()
+    assert show(f) == "a\n```\n|\n```"
+}
+
+test "rewriting touches only what differs and undoes in one step" {
+    let b = buffer("one é two| three")
+    b.rewrite("one ê two threx")
+    assert show(b) == "one ê two| threx"
+    b.undo_last()
+    assert show(b) == "one é two| three"
+    b.rewrite("one é two three")
+    assert b.undo.is_empty()
+}

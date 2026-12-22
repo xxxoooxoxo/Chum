@@ -1,0 +1,569 @@
+/// The text being edited: its selection, its history, and every way a key can change it.
+/// Selections are byte offsets on grapheme boundaries.
+namespace chum.edit
+
+priv const HISTORY: u64 = 500
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub lo: u64
+    pub hi: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct Caret {
+    anchor: u64
+    at: u64
+}
+
+/// One undoable change: `old` at byte `at` became `new`.
+priv struct Change {
+    at: u64
+    old: str
+    new: str
+    before: Caret
+    after: Caret
+}
+
+@derive(Copy, Eq, Show)
+pub enum Move {
+    Left
+    Right
+    WordLeft
+    WordRight
+    Up
+    Down
+    PageUp
+    PageDown
+    RowStart
+    RowEnd
+    Top
+    Bottom
+}
+
+@derive(Copy, Eq, Show)
+pub struct Splice {
+    pub at: u64
+    pub cut: u64
+    pub add: u64
+}
+
+pub struct Buffer {
+    pub text: str = ""
+    pub anchor: u64 = 0
+    pub at: u64 = 0
+    /// Goes up with every change to `text`.
+    pub rev: u64 = 1
+    /// The change that led to `rev`: `cut` bytes at `at` became `add` bytes.
+    pub last: Splice = Splice { at: 0, cut: 0, add: 0 }
+    /// The column Up and Down aim for, kept while they repeat.
+    priv goal: Option<f32> = .None
+    priv undo: Vec<Change> = []
+    priv redo: Vec<Change> = []
+    /// Whether the next typed letter joins the last undo step.
+    priv typing: bool = false
+}
+
+pub fn Buffer.new(move text: str) -> Buffer {
+    let at = text.len()
+    Buffer { text: move text, anchor: at, at }
+}
+
+pub fn Buffer.selection(b: Buffer) -> Span {
+    if b.anchor < b.at { Span { lo: b.anchor, hi: b.at } } else { Span { lo: b.at, hi: b.anchor } }
+}
+
+/// Whether the last thing that happened was typing.
+pub fn Buffer.is_typing(b: Buffer) -> bool { b.typing }
+
+pub fn Buffer.has_selection(b: Buffer) -> bool { b.anchor != b.at }
+
+pub fn Buffer.selected(b: Buffer) -> str {
+    let s = b.selection()
+    b.text[s.lo..s.hi].clone()
+}
+
+/// Puts the caret at `at`, moving the other end of the selection too unless `extend`.
+pub fn Buffer.place(mut b: Buffer, at: u64, extend: bool) {
+    b.at = at
+    if !extend { b.anchor = at }
+    b.goal = .None
+    b.typing = false
+}
+
+pub fn Buffer.select(mut b: Buffer, s: Span) {
+    b.anchor = s.lo
+    b.at = s.hi
+    b.goal = .None
+    b.typing = false
+}
+
+/// The column Up and Down are keeping to, if they were the last thing pressed.
+pub fn Buffer.aim(b: Buffer) -> Option<f32> { b.goal }
+
+/// Moves to `at` while Up and Down keep to column `x`.
+pub fn Buffer.place_aimed(mut b: Buffer, at: u64, extend: bool, x: f32) {
+    b.place(at, extend)
+    b.goal = .Some(x)
+}
+
+/// Deletes `s`, whatever is selected.
+pub fn Buffer.erase(mut b: Buffer, s: Span) { replace(mut b, s, "", Caret { anchor: s.lo, at: s.lo }, false) }
+
+pub fn Buffer.select_all(mut b: Buffer) { b.select(Span { lo: 0, hi: b.text.len() }) }
+
+priv fn splice(text: str, at: u64, cut: u64, add: str) -> str {
+    let out: str = ""
+    out.push(text[..at])
+    out.push(add)
+    out.push(text[at + cut..])
+    out
+}
+
+/// Replaces `s` with `new` as one undo step and selects `after`, in the new text's offsets.
+priv fn replace(mut b: Buffer, s: Span, new: str, after: Caret, join: bool) {
+    let old = b.text[s.lo..s.hi].clone()
+    if old == new { return }
+    let before = Caret { anchor: b.anchor, at: b.at }
+    b.text = splice(b.text, s.lo, s.hi - s.lo, new)
+    b.rev += 1
+    b.last = Splice { at: s.lo, cut: s.hi - s.lo, add: new.len() }
+    b.anchor = after.anchor
+    b.at = after.at
+    b.goal = .None
+    b.redo.clear()
+    let n = b.undo.len()
+    if join && b.typing && n > 0 && old.is_empty() && b.undo[n - 1].at + b.undo[n - 1].new.len() == s.lo {
+        b.undo[n - 1].new.push(new)
+        b.undo[n - 1].after = after
+    } else {
+        if n >= HISTORY { let _ = try b.undo.remove(0) }
+        b.undo.push(Change { at: s.lo, old: move old, new: new.clone(), before, after })
+    }
+    b.typing = join
+}
+
+priv fn replace_selection(mut b: Buffer, new: str, join: bool) {
+    let s = b.selection()
+    let end = s.lo + new.len()
+    replace(mut b, s, new, Caret { anchor: end, at: end }, join)
+}
+
+/// Types `text`. A space starts a new undo step, so undo goes back a word at a time.
+pub fn Buffer.type_text(mut b: Buffer, text: str) {
+    if text == " " { b.typing = false }
+    replace_selection(mut b, text, true)
+}
+
+/// Line endings from other systems become `\n`.
+pub fn plain(text: str) -> str {
+    if text.contains("\r") { text.replace("\r\n", "\n").replace("\r", "\n") } else { text.clone() }
+}
+
+pub fn Buffer.paste(mut b: Buffer, text: str) {
+    replace_selection(mut b, plain(text), false)
+}
+
+/// Inserts one or more file links as their own paragraphs and leaves the caret
+/// ready for writing. Reuse an existing newline after the selection.
+pub fn Buffer.attach(mut b: Buffer, links: str) {
+    if links.is_empty() { return }
+    let s = b.selection()
+    let before = if s.lo > 0 && b.text.byte(s.lo - 1) != '\n' { "\n" } else { "" }
+    let after = if s.hi < b.text.len() && b.text.byte(s.hi) == '\n' { "" } else { "\n" }
+    let at = s.lo + before.len() + links.len() + 1
+    replace(mut b, s, "$before$links$after", Caret { anchor: at, at }, false)
+}
+
+/// A selection covering exactly one attachment, including an optional final newline.
+pub fn Buffer.file_selection(b: Buffer, p: chum.flow.Page) -> Option<u64> {
+    if p.files.is_empty() || !b.has_selection() { return .None }
+    let s = b.selection()
+    let i = p.row_at(s.lo)
+    let r = p.rows[i]
+    if p.paras[r.para].block is .Attachment && s.lo == r.start && (s.hi == r.end || s.hi == r.end + 1) { return .Some(i) }
+    .None
+}
+
+pub fn Buffer.select_file(mut b: Buffer, p: chum.flow.Page, row: u64) {
+    let r = p.rows[row]
+    b.select(Span { lo: r.start, hi: r.end })
+}
+
+/// Typing at the edge of a folded link mustn't join the text to its Markdown.
+pub fn Buffer.write(mut b: Buffer, p: chum.flow.Page, words: str, typing: bool) {
+    if !b.has_selection() && !p.files.is_empty() && !words.is_empty() {
+        let r = p.rows[p.row_at(b.at)]
+        if p.paras[r.para].block is .Attachment {
+            if b.at == r.start {
+                let at = b.at + words.len()
+                replace(mut b, b.selection(), "$words\n", Caret { anchor: at, at }, false)
+            } else {
+                b.place(r.end, false)
+                b.paste("\n$words")
+            }
+            return
+        }
+    }
+    if typing { b.type_text(words) } else { b.paste(words) }
+}
+
+pub fn Buffer.cut(mut b: Buffer) -> str {
+    let s = b.selected()
+    replace_selection(mut b, "", false)
+    s
+}
+
+priv fn line_span(text: str, at: u64) -> Span {
+    let lo = at
+    while lo > 0 && text.byte(lo - 1) != '\n' { lo -= 1 }
+    Span { lo, hi: text.find_from("\n", at) ?? text.len() }
+}
+
+/// The marker the line after `mark` should open with: the next number, and an empty task box.
+priv fn next_mark(mark: str) -> str {
+    let i: u64 = 0
+    while i < mark.len() && (mark.byte(i) == ' ' || mark.byte(i) == '\t') { i += 1 }
+    let from = i
+    while i < mark.len() && mark.byte(i) >= '0' && mark.byte(i) <= '9' { i += 1 }
+    let out = mark[..from].clone()
+    if i > from {
+        let n = std.num.parse_u64(mark[from..i]) ?? 0
+        out.push_u64(n + 1)
+    }
+    let rest = mark[i..].clone()
+    let open = rest.replace("[x]", "[ ]")
+    out.push(open.replace("[X]", "[ ]"))
+    out
+}
+
+/// Return: continues a list or quote, and ends it when its line is empty.
+pub fn Buffer.newline(mut b: Buffer) {
+    let s = b.selection()
+    let line = line_span(b.text, s.lo)
+    let row = b.text[line.lo..line.hi].clone()
+    let mark = if row.starts_with("> ") { 2 } else { chum.flow.item_mark(row) }
+    if mark == 0 || s.lo < line.lo + mark { replace_selection(mut b, "\n", false); return }
+    if row[mark..].trim().is_empty() && !b.has_selection() {
+        replace(mut b, line, "", Caret { anchor: line.lo, at: line.lo }, false)
+        return
+    }
+    let add: str = "\n"
+    add.push(next_mark(row[..mark]))
+    replace_selection(mut b, add, false)
+}
+
+/// Whether byte `at` is part of a word. Non-ASCII letters count; dashes, quotes and CJK marks don't.
+priv fn is_word(text: str, at: u64) -> bool {
+    let b = text.byte(at)
+    if b < 0x80 {
+        return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '\''
+    }
+    let i = at
+    while !text.is_char_boundary(i) { i -= 1 }
+    let c = std.text.decode_char(text, i).c
+    if c == 0x2019 { return true }
+    !((c >= 0x80 && c < 0xc0) || (c >= 0x2000 && c < 0x2070) || (c >= 0x3000 && c < 0x3020))
+}
+
+priv fn word_left(text: str, from: u64) -> u64 {
+    let at = from
+    while at > 0 && !is_word(text, at - 1) { at -= 1 }
+    while at > 0 && is_word(text, at - 1) { at -= 1 }
+    at
+}
+
+priv fn word_right(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && !is_word(text, at) { at += 1 }
+    while at < text.len() && is_word(text, at) { at += 1 }
+    at
+}
+
+/// The word, or the run of spaces or punctuation, at byte `at`.
+pub fn word_at(text: str, at: u64) -> Span {
+    if text.is_empty() { return Span { lo: 0, hi: 0 } }
+    let i = if at >= text.len() || text.byte(at) == '\n' { if at == 0 { return Span { lo: 0, hi: 0 } } else { at - 1 } } else { at }
+    if text.byte(i) == '\n' { return Span { lo: at, hi: at } }
+    let word = is_word(text, i)
+    let lo = i
+    let hi = i
+    while lo > 0 && text.byte(lo - 1) != '\n' && is_word(text, lo - 1) == word { lo -= 1 }
+    while hi < text.len() && text.byte(hi) != '\n' && is_word(text, hi) == word { hi += 1 }
+    Span { lo, hi }
+}
+
+/// The whole line at byte `at`, without its line break.
+pub fn line_at(text: str, at: u64) -> Span { line_span(text, at) }
+
+/// Where `m` takes the caret. `page` must be laid out from this buffer's text.
+priv fn target(mut b: Buffer, page: chum.flow.Page, m: Move, rows: u64) -> u64 {
+    let row = page.row_at(b.at)
+    let r = page.rows[row]
+    if page.paras[r.para].block is .Attachment {
+        if b.at > r.start && m is .Left | .WordLeft { return r.start }
+        if b.at < r.end && m is .Right | .WordRight { return r.end }
+    }
+    match m {
+        .Left => chum.grid.prev(b.text, b.at)
+        .Right => if b.at < b.text.len() { chum.grid.next(b.text, b.at).end } else { b.at }
+        .WordLeft => word_left(b.text, b.at)
+        .WordRight => word_right(b.text, b.at)
+        .RowStart => page.rows[row].start
+        .RowEnd => page.row_end(b.text, row)
+        .Top => 0
+        .Bottom => b.text.len()
+        .Up | .Down | .PageUp | .PageDown => {
+            let step: u64 = if m is .Up | .Down { 1 } else { rows }
+            let up = m is .Up | .PageUp
+            let x = b.goal ?? page.x_at(b.text, row, b.at).to_f32()
+            let to = if up { row.saturating_sub(step) } else { std.num.min(row + step, page.rows.len() - 1) }
+            let at = if to == row { if up { 0 } else { b.text.len() } } else { page.hit(b.text, to, x) }
+            b.goal = .Some(x)
+            at
+        }
+    }
+}
+
+/// Moves the caret, extending the selection if `extend`. `rows` is how far a page moves.
+pub fn Buffer.go(mut b: Buffer, page: chum.flow.Page, m: Move, extend: bool, rows: u64) {
+    if b.has_selection() && !extend && m is .Left | .Right {
+        let s = b.selection()
+        b.place(if m is .Left { s.lo } else { s.hi }, false)
+        return
+    }
+    let at = target(mut b, page, m, rows)
+    if !page.files.is_empty() {
+        let r = page.rows[page.row_at(at)]
+        if page.paras[r.para].block is .Attachment && at > r.start && at < r.end {
+            at = if at < b.at { r.start } else { r.end }
+        }
+    }
+    let goal = if m is .Up | .Down | .PageUp | .PageDown { b.goal } else { Option<f32>.None }
+    b.place(at, extend)
+    b.goal = goal
+}
+
+/// Deletes the selection, or everything from the caret to where `m` would take it.
+pub fn Buffer.delete(mut b: Buffer, page: chum.flow.Page, m: Move) {
+    if b.file_selection(page) is .Some(i) {
+        let r = page.rows[i]
+        let hi = std.num.min(b.text.len(), r.end + 1)
+        replace(mut b, Span { lo: r.start, hi }, "", Caret { anchor: r.start, at: r.start }, false)
+        return
+    }
+    if !b.has_selection() {
+        let at = target(mut b, page, m, 1)
+        // A backspace in the line after an image first selects it. A second
+        // press unlinks it. Never erase only the bracket or its line break.
+        if !page.files.is_empty() {
+            let i = page.row_at(b.at)
+            let r = page.rows[i]
+            if page.paras[r.para].block is .Attachment { b.select_file(page, i); return }
+            let j = page.row_at(at)
+            if page.paras[page.rows[j].para].block is .Attachment { b.select_file(page, j); return }
+            if m is .RowStart && b.at == r.start && i > 0 && page.paras[page.rows[i - 1].para].block is .Attachment {
+                b.select_file(page, i - 1)
+                return
+            }
+        }
+        // At the very start of a line, deleting to its start takes the line break.
+        b.anchor = if m is .RowStart && at == b.at { chum.grid.prev(b.text, at) } else { at }
+    }
+    let s = b.selection()
+    let anchor = b.anchor
+    replace(mut b, s, "", Caret { anchor: s.lo, at: s.lo }, false)
+    if s.lo == s.hi { b.anchor = b.at }
+    let n = b.undo.len()
+    if s.lo != s.hi && n > 0 && anchor != b.at { b.undo[n - 1].before = Caret { anchor: s.lo, at: s.hi } }
+}
+
+/// Wraps the selection in `mark`, or unwraps it. With no selection, opens an empty pair.
+pub fn Buffer.toggle_mark(mut b: Buffer, mark: str) {
+    let s = b.selection()
+    let n = mark.len()
+    let inside = b.text[s.lo..s.hi].clone()
+    if s.lo >= n && s.hi + n <= b.text.len() && b.text.is_char_boundary(s.lo - n) && b.text.is_char_boundary(s.hi + n)
+        && b.text[s.lo - n..s.lo] == mark && b.text[s.hi..s.hi + n] == mark {
+        let wide = Span { lo: s.lo - n, hi: s.hi + n }
+        replace(mut b, wide, inside, Caret { anchor: s.lo - n, at: s.hi - n }, false)
+        return
+    }
+    let new: str = mark.clone()
+    new.push(inside)
+    new.push(mark)
+    replace(mut b, s, new, Caret { anchor: s.lo + n, at: s.hi + n }, false)
+}
+
+/// Ticks or clears the task box whose inner byte is `i`, leaving the caret alone.
+pub fn Buffer.toggle_box(mut b: Buffer, i: u64) {
+    let here = Caret { anchor: b.anchor, at: b.at }
+    let new = if b.text.byte(i) == ' ' { "x" } else { " " }
+    replace(mut b, Span { lo: i, hi: i + 1 }, new, here, false)
+}
+
+/// Changes the text to `new` as one undo step, touching only the part that differs, and keeps the
+/// caret where it was in the words.
+pub fn Buffer.rewrite(mut b: Buffer, new: str) {
+    let old = b.text.clone()
+    let top = std.num.min(old.len(), new.len())
+    let lo: u64 = 0
+    while lo < top && old.byte(lo) == new.byte(lo) { lo += 1 }
+    while !old.is_char_boundary(lo) || !new.is_char_boundary(lo) { lo -= 1 }
+    let same: u64 = 0
+    while same < top - lo && old.byte(old.len() - 1 - same) == new.byte(new.len() - 1 - same) { same += 1 }
+    while !old.is_char_boundary(old.len() - same) || !new.is_char_boundary(new.len() - same) { same -= 1 }
+    let hi = old.len() - same
+    let end = new.len() - same
+    let after = Caret { anchor: moved(b.anchor, lo, hi, end), at: moved(b.at, lo, hi, end) }
+    replace(mut b, Span { lo, hi }, new[lo..end].clone(), after, false)
+}
+
+/// Where a position goes when bytes `lo..hi` are replaced and now end at `end`.
+priv fn moved(at: u64, lo: u64, hi: u64, end: u64) -> u64 {
+    // Ticking boxes changes letters without moving any, so the caret can stay put.
+    if at <= lo || hi == end { at } else if at >= hi { at + end - hi } else { end }
+}
+
+/// What a line can be made into.
+@derive(Copy, Eq, Show)
+pub enum Shape {
+    Heading { level: u64 }
+    Bullet
+    Ordered
+    Task
+    Quote
+}
+
+/// The length of whatever opens `line`: a heading's marks, a list marker, or a quote's.
+priv fn opening(line: str) -> u64 {
+    if line.starts_with("> ") { return 2 }
+    let h = chum.flow.heading_mark(line)
+    if h > 0 { h } else { chum.flow.item_mark(line) }
+}
+
+priv fn mark_for(k: Shape, n: u64) -> str {
+    match k {
+        .Heading { level } => { let s: str = ""; for _ in 0..level { s.push("#") }; s.push(" "); s }
+        .Bullet => "- "
+        .Ordered => "$n. "
+        .Task => "- [ ] "
+        .Quote => "> "
+    }
+}
+
+/// Whether `mark` already makes a line a `k`.
+priv fn is_shape(mark: str, k: Shape) -> bool {
+    let m = mark.trim()
+    match k {
+        .Heading { level } => m.starts_with("#") && m.len() == level
+        .Quote => m == ">"
+        .Task => m.ends_with("]")
+        .Bullet => m == "-" || m == "*" || m == "+"
+        .Ordered => m.ends_with(".") || m.ends_with(")")
+    }
+}
+
+/// Makes the selected lines headings, list items, tasks or quotes, or plain again if they all
+/// already are.
+pub fn Buffer.shape(mut b: Buffer, k: Shape) {
+    let s = b.selection()
+    let lo = line_span(b.text, s.lo).lo
+    let hi = line_span(b.text, s.hi).hi
+    let chunk = b.text[lo..hi].clone()
+    let lines = chunk.split("\n")
+    let already = true
+    for l in lines { if !l.trim().is_empty() && !is_shape(l[..opening(l)].clone(), k) { already = false } }
+    if lines.len() == 1 && lines[0].is_empty() { already = false }
+    let out = b.text[..lo].clone()
+    let n: u64 = 0
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\n") }
+        let l = lines[i].clone()
+        // Blank lines between items stay blank.
+        if l.trim().is_empty() && lines.len() > 1 { out.push(l); continue }
+        n += 1
+        if !already { out.push(mark_for(k, n)) }
+        out.push(l[opening(l)..])
+    }
+    out.push(b.text[hi..])
+    let chosen = b.has_selection()
+    let caret = b.text.len() - b.at
+    b.rewrite(out)
+    let end = b.text.len()
+    if chosen { b.select(Span { lo, hi: line_span(b.text, b.selection().hi).hi }) } else { b.place(std.num.max(lo, end - std.num.min(caret, end)), false) }
+}
+
+/// Puts the selection in a code block, or opens an empty one.
+pub fn Buffer.fence(mut b: Buffer) {
+    let s = b.selection()
+    let inside = b.selected()
+    let gap = if s.lo == 0 || b.text.byte(s.lo - 1) == '\n' { "" } else { "\n" }
+    let new = "$gap```\n$inside\n```"
+    let at = s.lo + gap.len() + 4 + inside.len()
+    replace(mut b, s, new, Caret { anchor: at, at }, false)
+}
+
+/// Links the selection to `url`, and leaves the caret where the missing part goes.
+pub fn Buffer.link(mut b: Buffer, url: str) {
+    let s = b.selection()
+    let words = b.selected()
+    let new = "[$words]($url)"
+    let at = if words.is_empty() { s.lo + 1 } else if url.is_empty() { s.lo + words.len() + 3 } else { s.lo + new.len() }
+    replace(mut b, s, new, Caret { anchor: at, at }, false)
+}
+
+pub fn Buffer.undo_last(mut b: Buffer) {
+    let .Some(c) = (try b.undo.pop()).ok() else { return }
+    b.text = splice(b.text, c.at, c.new.len(), c.old)
+    b.rev += 1
+    b.last = Splice { at: c.at, cut: c.new.len(), add: c.old.len() }
+    b.anchor = c.before.anchor
+    b.at = c.before.at
+    b.goal = .None
+    b.typing = false
+    b.redo.push(move c)
+}
+
+pub fn Buffer.redo_last(mut b: Buffer) {
+    let .Some(c) = (try b.redo.pop()).ok() else { return }
+    b.text = splice(b.text, c.at, c.old.len(), c.new)
+    b.rev += 1
+    b.last = Splice { at: c.at, cut: c.old.len(), add: c.new.len() }
+    b.anchor = c.after.anchor
+    b.at = c.after.at
+    b.goal = .None
+    b.typing = false
+    b.undo.push(move c)
+}
+
+/// Words are runs of letters, digits and apostrophes that hold at least one letter or digit.
+pub fn count_words(text: str) -> u64 {
+    let n: u64 = 0
+    let inside = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let w = is_word(text, i)
+        if w && !inside && c != '_' && c != '\'' { n += 1; inside = true }
+        if !w { inside = false }
+    }
+    n
+}
+
+/// The sentence at byte `at`, within its line.
+pub fn sentence_at(text: str, at: u64) -> Span {
+    let line = line_span(text, at)
+    let lo = line.lo
+    let i = line.lo
+    while i < line.hi {
+        let c = text.byte(i)
+        i += 1
+        if c != '.' && c != '!' && c != '?' { continue }
+        while i < line.hi && !(text.byte(i) == ' ') && !is_word(text, i) { i += 1 }
+        if i < line.hi && text.byte(i) != ' ' { continue }
+        while i < line.hi && text.byte(i) == ' ' { i += 1 }
+        if i > at || i >= line.hi { return Span { lo, hi: i } }
+        lo = i
+    }
+    Span { lo, hi: line.hi }
+}

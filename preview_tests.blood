@@ -1,0 +1,247 @@
+/// Drives the rendered page offscreen with real key and mouse events.
+namespace chum.app
+
+const TOUR: str = "# Weekend in Sonoma\n\nMeet at the *trailhead* at **seven**. Bring `water`, the [trail map](https://example.com/map) and ==sunscreen==, not ~~sandals~~.\n\n## What to pack\n\n- [x] Download the map\n- [ ] Pack the picnic\n  - Bread and cheese\n  - Two bottles\n- Cash for parking\n\n1. Park by the barn\n1. Walk to the ridge\n\n> The best walks are the ones you *nearly* skipped.\n\n### Costs\n| Item | Where | Cost |\n| --- | :---: | ---: |\n| Parking | Gate | $10 |\n| Lunch | **Barn** | $24 |\n\n```swift\nlet miles = 6.2\nprint(\"\\(miles) to go\")\n```\n\n---\n\nHome by dusk 🌅. Café, 日本語, 👩‍👧."
+
+/// Opens the app on one note, wide enough for `mode`.
+priv fn preview_rig(text: str, width: u64, mode: u64, theme: u64, dir: str) -> Rig needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    chum.library.save(dir, std.path.join(dir, "a.md"), text)?
+    chum.settings.write("$dir/prefs.json", chum.settings.Settings { layout: chum.settings.LAYOUT, width, height: 600, text_size: 16, focus: 0, spelling: false, mode, theme })?
+    rig(dir, "$dir/prefs.json")
+}
+
+test "every theme renders in light and dark" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-themes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for i in 0..chum.theme.ALL.len() {
+            let g = preview_rig(TOUR, 720, 2, i, tmp.path())?
+            assert g.s.mode is .Read && g.s.theme == chum.theme.ALL[i] && g.s.rendered()
+            shot(g, "20-${g.s.theme.name()}")
+            g.s.light = false
+            run_for(mut g, 60)
+            shot(g, "20-${g.s.theme.name()}-dark")
+            g.r.close()
+        }
+    }
+}
+
+/// Where byte `at` is on screen, a little inside its letter.
+priv fn on_page(g: Rig, words: str, more: u64) -> (i64, i64) {
+    let at = (g.s.buf.text.find(words) catch { std.NotFound { .. } => 0 }) + more
+    let r = g.s.spot(at)
+    (r.x.to_i64() + 2, (r.y + r.h / 2.0).to_i64())
+}
+
+test "the rendered page is typed in, and the Markdown under it stays clean" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-render")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let g = preview_rig("# Trip\n\nBring **water** and *maps*.\n\n- [ ] Pack\n- Tent\n\n| A | B |\n| - | - |\n| c | d |", 640, 0, 0, tmp.path())?
+        assert g.s.mode is .Write
+        key(g, 'r', 1)
+        run_for(mut g, 60)
+        assert g.s.mode is .Read && g.s.rendered()
+        // A click lands in the word it's on, and its marks come back to be edited.
+        let (x, y) = on_page(g, "water", 2)
+        click(g, x, y)
+        run_for(mut g, 60)
+        assert g.s.buf.at == g.s.buf.text.find("water")? + 2
+        shot(g, "21-touched")
+        write(g, "XY")
+        run_for(mut g, 60)
+        assert g.s.buf.text.contains("Bring **waXYter** and")
+        key(g, 'z', 1)
+        run_for(mut g, 40)
+        // Two clicks pick the word even though the first one moved it.
+        let (ax, ay) = on_page(g, "maps", 2)
+        click(g, ax, ay)
+        click(g, ax, ay)
+        run_for(mut g, 60)
+        assert g.s.buf.selected() == "maps"
+        key(g, 'b', 1)
+        run_for(mut g, 60)
+        assert g.s.buf.text.contains("***maps***")
+        key(g, 'z', 1)
+        run_for(mut g, 40)
+        // The start of a heading is its first word, and Backspace there makes it plain.
+        key(g, 0xF700, 1)
+        run_for(mut g, 40)
+        assert g.s.buf.at == 2
+        key(g, 127, 0)
+        run_for(mut g, 40)
+        assert g.s.buf.text.starts_with("Trip\n")
+        write(g, "## ")
+        run_for(mut g, 40)
+        assert g.s.buf.text.starts_with("## Trip\n") && g.s.leaf.sheet.lines[0].plan.kind == .Heading { level: 2 }
+        // Return at the start of a heading moves all of it down.
+        write(g, "\n")
+        run_for(mut g, 40)
+        assert g.s.buf.text.starts_with("\n## Trip\n") && g.s.buf.at == 4
+        key(g, 'z', 1)
+        run_for(mut g, 40)
+        // Down the page and back up, the caret keeps its column and never stops in a mark.
+        let box = on_page(g, "Pack", 0)
+        click(g, box.0 + 1, box.1)
+        run_for(mut g, 40)
+        key(g, 0xF702, 0)
+        run_for(mut g, 40)
+        assert g.s.buf.at == g.s.buf.text.find("\n- [ ]")?
+        key(g, 0xF703, 0)
+        run_for(mut g, 40)
+        assert g.s.buf.at == g.s.buf.text.find("Pack")?
+        key(g, 0xF701, 0)
+        run_for(mut g, 40)
+        assert g.s.buf.at == g.s.buf.text.find("Tent")?
+        // Boxes tick with a click, and Return carries on a list.
+        click(g, box.0 - 18, box.1)
+        run_for(mut g, 40)
+        assert g.s.buf.text.contains("- [x] Pack")
+        let tent = on_page(g, "Tent", 4)
+        click(g, tent.0, tent.1)
+        write(g, "\nRope")
+        run_for(mut g, 40)
+        assert g.s.buf.text.contains("- Tent\n- Rope\n")
+        // A table shows its Markdown while the caret is in it.
+        let cell = on_page(g, "d |", 0)
+        click(g, cell.0, cell.1)
+        run_for(mut g, 60)
+        assert g.s.buf.at == g.s.buf.text.find("d |")? && g.s.leaf.sheet.lines[g.s.leaf.sheet.lines.len() - 1].plan.raw
+        shot(g, "22-table")
+        run_for(mut g, 450)
+        assert std.sys.Fs.read_text(g.s.path)? == g.s.buf.text
+        key(g, 'r', 1)
+        run_for(mut g, 40)
+        assert g.s.mode is .Write && g.s.leaf.rev == 0
+        g.r.close()
+    }
+}
+
+test "side by side, both pages edit the note and scroll together" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-split")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let long: str = TOUR.clone()
+        for i in 0..30u64 { long.push("\n\n## Stop $i\n\nWords about **stop $i** that run on for long enough to wrap in both of the pages.") }
+        let g = preview_rig(long, 1000, 0, 0, tmp.path())?
+        // Leave the height to the test, or the window grows to fit all of it.
+        g.s.fit = false
+        g.s.tall = 640.0
+        key(g, 'r', 3)
+        run_for(mut g, 120)
+        assert g.s.mode is .Split && !g.s.rendered() && g.s.leaf.rows.width == 500.0
+        key(g, 0xF700, 1)
+        run_for(mut g, 500)
+        assert g.s.scroll == 0.0 && g.s.read == 0.0
+        shot(g, "23-split")
+        // Typing on the left shows up on the right.
+        write(g, "Hi ")
+        run_for(mut g, 60)
+        assert g.s.leaf.sheet.text.starts_with("Hi # Weekend")
+        key(g, 'z', 1)
+        // The wheel over either page moves both, and they reach the ends together.
+        post(g, ui.engine.EV_MOVE, 0, 700 * 16, 300 * 16)
+        for _ in 0..6 { post(g, ui.engine.EV_SCROLL, 0, 0, -200 * 16) }
+        run_for(mut g, 60)
+        assert g.s.read > 1000.0 && g.s.scroll > 500.0
+        let h = g.s.view_h()
+        let here = g.s.point_at(true, g.s.read + g.s.share(true) * h - TOP)
+        let there = g.s.point_at(false, g.s.scroll + g.s.share(true) * h - TOP)
+        assert here.line == there.line
+        shot(g, "24-split-down")
+        post(g, ui.engine.EV_MOVE, 0, 200 * 16, 300 * 16)
+        for _ in 0..80 { post(g, ui.engine.EV_SCROLL, 0, 0, -200 * 16) }
+        run_for(mut g, 60)
+        assert g.s.share(true) > 0.99 && g.s.share(false) > 0.99
+        // A click on the right puts the caret there, and the left follows what's typed.
+        let y = g.s.leaf.rows.places[g.s.leaf.sheet.lines.len() - 1].top + TOP - g.s.read + 10.0
+        click(g, 640, y.to_i64())
+        run_for(mut g, 60)
+        assert g.s.rendered() && g.s.buf.at > g.s.buf.text.find("Words about **stop 29")?
+        write(g, "ZZ")
+        run_for(mut g, 60)
+        assert g.s.buf.text.contains("ZZ") && g.s.spot(g.s.buf.at).y > BAR && g.s.spot(g.s.buf.at).y < h - FOOT
+        let left = g.s.line_top(false, g.s.laid.page.paras.len() - 1) + TOP - g.s.scroll
+        assert left > 0.0 && left < h
+        key(g, 'r', 3)
+        run_for(mut g, 60)
+        assert g.s.mode is .Read && !g.s.beside
+        g.r.close()
+    }
+}
+
+test "themes are picked from a list and remembered with the layout" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-pick")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let g = preview_rig(TOUR, 720, 0, 0, tmp.path())?
+        key(g, 'k', 1)
+        write(g, "preview th")
+        run_for(mut g, 60)
+        key(g, 13, 0)
+        run_for(mut g, 200)
+        assert g.s.panel is .Themes && actions(g.s).len() == 6
+        shot(g, "25-themes")
+        write(g, "git")
+        run_for(mut g, 40)
+        key(g, 13, 0)
+        run_for(mut g, 60)
+        assert g.s.panel is .None && g.s.theme is .GitHub && g.s.mode is .Read
+        let again = State { dir: g.s.dir.clone(), prefs: g.s.prefs.clone() }
+        again.recall()
+        assert again.theme is .GitHub && again.mode is .Read && !again.beside
+        g.r.close()
+    }
+}
+
+test "pictures and files sit on the rendered page and still select, open and scroll" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-leaf-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir/Attachments")?
+        std.sys.Fs.write("$dir/Attachments/view.bmp", bands(300, 180))?
+        std.sys.write_text("$dir/Attachments/plan.txt", "Friday")?
+        let g = preview_rig("# Day\n\n![View](Attachments/view.bmp)\n\n[Plan.txt](Attachments/plan.txt)\n\n[Gone.pdf](Attachments/gone.pdf)\n\nEnd", 640, 2, 0, dir)?
+        wait_for_image(mut g, "view.bmp")
+        run_for(mut g, 200)
+        assert (g.s.files.get("view.bmp") ?? FileInfo {}).texture > 0
+        let k = g.s.leaf.sheet.line_at(g.s.buf.text.find("![View")?)
+        assert g.s.leaf.rows.places[k].h == 180.0
+        shot(g, "26-files")
+        let x = g.s.leaf.rows.left.to_i64() + 40
+        click(g, x, (TOP + g.s.leaf.rows.places[k].top + 90.0 - g.s.read).to_i64())
+        run_for(mut g, 60)
+        assert g.s.selected_card() == .Some(0)
+        // Beside a small picture is the page, not the picture.
+        assert g.s.leaf_card(g.s.leaf.rows.left + 320.0, TOP + g.s.leaf.rows.places[k].top + 90.0 - g.s.read) is .None
+        click(g, x, (TOP + g.s.leaf.rows.places[k + 2].top + 30.0 - g.s.read).to_i64())
+        run_for(mut g, 60)
+        assert g.s.selected_card() == .Some(1)
+        shot(g, "27-file-chosen")
+        key(g, 127, 0)
+        run_for(mut g, 60)
+        assert !g.s.buf.text.contains("Plan.txt") && std.sys.Fs.exists("$dir/Attachments/plan.txt")?
+        g.r.close()
+    }
+}
+
+test "a long note stays quick to type in on the rendered page" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-long")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let long: str = ""
+        for _ in 0..60 { long.push(TOUR); long.push("\n\n") }
+        let g = preview_rig(long, 720, 2, 0, tmp.path())?
+        let sink = ui.Cmds.new<Msg>()
+        g.s.buf.place(g.s.buf.text.len() / 2, false)
+        on(mut g.s, .Type { text: "a" }, mut sink)
+        let t = std.time.Timer.start()
+        for _ in 0..40 { on(mut g.s, .Type { text: "e" }, mut sink) }
+        let each = t.elapsed_ns() / 40_000
+        std.sys.Stdio.eprintln("${long.len() / 1000} KB rendered page: $each us per key")
+        assert g.s.leaf.sheet.text == g.s.buf.text
+        assert each < 40_000
+        g.r.close()
+    }
+}

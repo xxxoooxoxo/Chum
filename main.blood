@@ -1,0 +1,57 @@
+namespace chum
+
+/// Follows the Mac's light or dark appearance and its Reduce Motion setting.
+priv fn follow_system(mut s: chum.app.State) needs { chum.Mac } {
+    s.light = chum.Mac.dark() == 0
+    s.calm = chum.Mac.reduce_motion() == 1
+}
+
+/// The fonts inside the app bundle, or the source tree's when run from there.
+priv fn font_dir() -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    let exe = std.os.self_path() ?? ""
+    for dir in [std.path.normalize("$exe/../../Resources/fonts"), "assets/fonts"] {
+        if std.sys.Fs.exists("$dir/iAWriterDuoS-Regular.ttf") ?? false { return .Some(dir.clone()) }
+    }
+    .None
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, chum.Mac } {
+        // Every caret position assumes these letter widths, so don't run with a stand-in.
+        let .Some(fonts) = font_dir() else {
+            std.sys.Stdio.eprintln("chum: can't find the iA Writer Duo fonts")
+            return 1
+        }
+        let home = std.sys.Env.var("HOME") ?? "."
+        let dir = std.sys.Env.var("CHUM_DIR") ?? std.path.join(home, "Chum")
+        let s = chum.app.State { dir: move dir, prefs: std.path.join(home, "Library/Application Support/Chum/settings.json") }
+        follow_system(mut s)
+        s.recall()
+        s.start()
+        s.measure()
+        // The window opens once it's been put where it belongs.
+        s.shown = false
+
+        let r = ui.app.Runner.open<ui.app.Main, chum.app.Msg>()
+        defer r.close()
+        for f in chum.theme.fonts(fonts) { r.font(f.0, f.1) }
+        // Come straight back from the first turn, or the shortcut isn't registered until something happens.
+        r.wake_now()
+        while r.next(mut s, chum.app.shell, { _, s, mut v => chum.app.draw(s, mut v) }, { mut s, move msg, mut cmds => chum.app.on(mut s, move msg, mut cmds) }) {
+            if s.host == 0 {
+                s.host = r.window_handle(ui.app.MAIN)
+                chum.Mac.watch_right_clicks(s.host)
+                chum.Mac.float(if s.on_top { 1 } else { 0 })
+                s.shown = true
+                let _ = ui.WindowHost.register_hotkey(s.host, chum.app.SUMMON.to_u64(), chum.app.SUMMON_KEY, chum.app.SUMMON_MODS)
+            }
+            chum.app.after_turn(mut r, mut s)
+            follow_system(mut s)
+            // The search field looks after its own.
+            if s.focused && s.page_on { let _ = ui.WindowHost.set_ime_cursor(s.host, [s.ime()]) }
+        }
+        s.save()
+        s.remember()
+        0
+    }
+}

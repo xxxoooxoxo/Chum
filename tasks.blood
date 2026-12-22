@@ -1,0 +1,92 @@
+/// Task lists: collecting them from anywhere, copying what's left to do, and clearing what's done.
+namespace chum.tasks
+
+/// A task: the byte inside its box, and everything it says.
+pub struct Task {
+    pub box: u64
+    pub done: bool
+    /// Where it starts and ends, with any lines indented under it.
+    pub at: chum.edit.Span
+    pub text: str
+}
+
+/// Every task in `text` that touches `within`.
+pub fn list(text: str, within: chum.edit.Span) -> Vec<Task> {
+    let page = chum.flow.page(text, 1_000_000, 0)
+    let out: Vec<Task> = []
+    let i: u64 = 0
+    while i < page.paras.len() {
+        let p = page.paras[i]
+        i += 1
+        let .Some(box) = chum.flow.box_at(text, p) else { continue }
+        let words = text[p.start + p.mark..p.end].clone()
+        let end = p.end
+        // Lines indented under a task are part of it.
+        while i < page.paras.len() {
+            let q = page.paras[i]
+            let line: view str = text[q.start..q.end]
+            if !(q.block is .Body) || !line.starts_with("  ") { break }
+            words.push("\n")
+            words.push(line.trim())
+            end = q.end
+            i += 1
+        }
+        if p.start > within.hi || end < within.lo { continue }
+        out.push(Task { box, done: text.byte(box) != ' ', at: chum.edit.Span { lo: p.start, hi: end }, text: move words })
+    }
+    out
+}
+
+/// The unfinished tasks in `within` as a plain list, the text with them ticked, and how many.
+pub fn take(text: str, within: chum.edit.Span) -> (str, str, u64) {
+    let out: str = ""
+    let ticked: str = ""
+    let at: u64 = 0
+    let n: u64 = 0
+    for t in list(text, within) {
+        if t.done { continue }
+        if n > 0 { out.push("\n") }
+        out.push("- ")
+        out.push(t.text.replace("\n", "\n  "))
+        ticked.push(text[at..t.box])
+        ticked.push("x")
+        at = t.box + 1
+        n += 1
+    }
+    ticked.push(text[at..])
+    (move out, move ticked, n)
+}
+
+/// The text without its finished tasks, and how many went.
+pub fn clear_done(text: str) -> (str, u64) {
+    let out: str = ""
+    let at: u64 = 0
+    let n: u64 = 0
+    for t in list(text, chum.edit.Span { lo: 0, hi: text.len() }) {
+        if !t.done { continue }
+        out.push(text[at..t.at.lo])
+        // Its line break goes too.
+        at = std.num.min(t.at.hi + 1, text.len())
+        n += 1
+    }
+    out.push(text[at..])
+    (move out, n)
+}
+
+/// Adds `words` to the end of a Bucket note as one task, starting the note if it's empty.
+pub fn add(bucket: str, words: str) -> str {
+    let out = if bucket.trim().is_empty() { "# Bucket\n" } else { bucket.clone() }
+    if !out.ends_with("\n") { out.push("\n") }
+    // Leave a gap under the title, but keep tasks together.
+    let last: view str = out.trim()
+    if last.starts_with("#") && !last.contains("\n") && !out.ends_with("\n\n") { out.push("\n") }
+    out.push("- [ ] ")
+    let first = true
+    for line in chum.edit.plain(words).trim().split("\n") {
+        if line.trim().is_empty() { continue }
+        if !first { out.push("\n      ") }
+        out.push(line.trim())
+        first = false
+    }
+    out
+}

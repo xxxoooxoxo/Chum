@@ -1,0 +1,45 @@
+/// What Chum remembers between launches.
+namespace chum.settings
+
+/// Goes up when old window sizes stop making sense.
+pub const LAYOUT: u64 = 2
+
+@derive(std.Json, Eq, Show)
+pub struct Settings {
+    pub layout: u64 = 1
+    pub width: u64
+    pub height: u64
+    pub text_size: u64
+    /// 0 off, 1 sentence, 2 paragraph.
+    pub focus: u64
+    pub spelling: bool = true
+    /// Whether the note stays above other apps.
+    pub on_top: bool = true
+    /// Whether the window grows and shrinks with the note, and the least height it keeps if so.
+    pub fit: bool = true
+    pub floor: u64 = 0
+    /// Whether double-tapped Shift works from other apps.
+    pub gestures: bool = false
+    /// 0 the Markdown, 1 both side by side, 2 the rendered page.
+    pub mode: u64 = 0
+    /// Whether the preview last opened beside the Markdown.
+    pub beside: bool = false
+    /// The preview's theme, as its place in `chum.theme.ALL`.
+    pub theme: u64 = 0
+    /// Whether the list of notes shows beside the open one.
+    pub sidebar: bool = false
+    /// The file names of pinned notes, in order.
+    pub pins: Vec<str> = []
+}
+
+/// Reads the settings at `path`, or none if there aren't any that make sense.
+pub fn read(path: str) -> Option<Settings> needs { std.sys.Fs } {
+    let found: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = found else { return .None }
+    (try std.json.decode<Settings>(text)).ok()
+}
+
+pub fn write(path: str, s: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(s)))?
+}

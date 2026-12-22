@@ -1,0 +1,53 @@
+namespace chum.library
+
+test "notes save, list, and move to the trash" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "notes"
+        let a = fresh_path(dir)
+        save(dir, a, "# Plan\n\n- [ ] Buy **milk**\n")?
+        let b = fresh_path(dir)
+        assert a != b
+        save(dir, b, "Second")?
+        std.sys.write_text("notes/skip.txt", "no")?
+        let all = list(dir, [])?
+        assert all.len() == 2
+        for n in all {
+            if n.path == a { assert n.title == "Plan" && n.preview == "Buy milk" }
+        }
+        let hits = search(list(dir, [])?, "MILK")
+        assert hits.len() == 1 && hits[0].path == a && hits[0].preview == "Buy milk"
+        let gone = trash(dir, a)?
+        assert list(dir, [])?.len() == 1
+        assert std.sys.Fs.read_text(gone)? == "# Plan\n\n- [ ] Buy **milk**\n"
+    }
+}
+
+test "listing again reads only what changed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        save("notes", "notes/a.md", "One")?
+        let first = list("notes", [])?
+        // An entry that still matches its file is kept as it was.
+        first[0].title = "Kept"
+        assert list("notes", first)?[0].title == "Kept"
+        put_first(mut first, "notes/a.md", "Two")?
+        assert first.len() == 1 && first[0].title == "Two"
+    }
+}
+
+test "a title is the first line with words" {
+    assert summary("\n\n---\n## Hello\nthere") == ("Hello", "there")
+    assert summary("") == ("", "")
+}
+
+test "days read the way people say them" {
+    let now = std.time.utc(std.time.parse_rfc3339("2026-12-22T09:00:00Z")?)
+    let at = [("2026-12-22T01:00:00Z", "Today"), ("2026-12-21T23:59:00Z", "Yesterday"), ("2026-12-18T09:00:00Z", "Friday")
+        ("2026-12-05T09:00:00Z", "Dec 5"), ("2025-12-22T09:00:00Z", "Dec 22, 2025")]
+    for (when, name) in at { assert day_name(std.time.utc(std.time.parse_rfc3339(when)?), now) == name }
+}
+
+test "a result shows the words around its match" {
+    let text = "# Trip\n\nWe should book the **ferry** before the summer rush starts."
+    let m = chum.find.first(text, "summer", 0)
+    assert m is .Some(s) && context(text, s) == "…before the summer rush starts."
+}

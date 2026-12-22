@@ -1,0 +1,305 @@
+/// The text grid has one logical row per attachment. The sparse index below
+/// gives those rows real heights without changing the cost of plain notes.
+namespace chum.app
+
+@derive(Copy)
+priv struct FileInfo {
+    checked: bool = false
+    present: bool = false
+    bytes: u64 = 0
+    inode: u64 = 0
+    modified: u64 = 0
+    w: u64 = 0
+    h: u64 = 0
+    texture: u32 = 0
+    ticket: u64 = 0
+    decoded: bool = false
+}
+
+priv struct Card {
+    row: u64
+    link: chum.media.Link
+    top: f32
+    height: f32
+    w: f32
+    photo: f32
+}
+
+priv const FILE_H: f32 = 62.0
+priv const CAPTION: f32 = 44.0
+
+priv fn column(g: Geo) -> f32 { g.cols.to_f32() * g.unit }
+
+priv fn layout_cards(s: State, text: str, p: chum.flow.Page, g: Geo) -> Vec<Card> {
+    let cards: Vec<Card> = []
+    let extra: f32 = 0.0
+    for row in p.files {
+        let r = p.rows[row]
+        let .Some(link) = chum.media.parse(text[r.start..r.end]) else { continue }
+        let info = s.files.get(link.name) ?? FileInfo {}
+        let w = column(g) - 16.0
+        let photo: f32 = 0.0
+        let height = FILE_H
+        if link.image && (!info.checked || info.w > 0 || (info.present && !info.decoded)) {
+            let ratio = if info.h > 0 { info.w.to_f32() / info.h.to_f32() } else { 1.8 }
+            // Leave room for the filename even for a very tall or tiny image.
+            photo = std.f32.min(248.0, std.f32.round(w / ratio))
+            if info.h > 0 { photo = std.f32.min(photo, info.h.to_f32()) }
+            photo = std.f32.max(1.0, photo)
+            w = std.f32.min(w, std.f32.max(1.0, std.f32.round(photo * ratio)))
+            height = photo + CAPTION
+        }
+        cards.push(Card { row, link: link.clone(), top: row.to_f32() * g.line + extra, height, w, photo })
+        extra += height - g.line
+    }
+    cards
+}
+
+/// Index of the first card at or after row.
+priv fn card_index(cards: [Card], row: u64) -> u64 {
+    let low: u64 = 0
+    let high = cards.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if cards[mid].row < row { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+priv fn row_y(cards: [Card], line: f32, row: u64) -> f32 {
+    let i = card_index(cards, row)
+    if i == 0 { return row.to_f32() * line }
+    let c = cards[i - 1]
+    c.top + c.height + (row - c.row - 1).to_f32() * line
+}
+
+/// Inverse of row_y, including the interior of each preview. y is measured
+/// from the first line of the page, before the top margin or scrolling.
+priv fn row_for(cards: [Card], line: f32, y: f32) -> u64 {
+    if y <= 0.0 { return 0 }
+    let low: u64 = 0
+    let high = cards.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if cards[mid].top <= y { low = mid + 1 } else { high = mid }
+    }
+    if low == 0 { return (y / line).to_u64() }
+    let c = cards[low - 1]
+    if y < c.top + c.height { return c.row }
+    c.row + 1 + ((y - c.top - c.height) / line).to_u64()
+}
+
+fn State.card_under(s: State, x: f32, y: f32) -> Option<u64> {
+    if s.laid.cards.is_empty() || y < BAR || y >= s.h - FOOT { return .None }
+    if s.on_leaf(x) { return s.leaf_card(x, y) }
+    let g = s.metrics()
+    if x < g.left || x > g.left + column(g) { return .None }
+    let dy = y + s.scroll - TOP
+    let cards = s.laid.cards
+    let row = row_for(cards, g.line, dy)
+    let i = card_index(cards, row)
+    if i >= cards.len() || cards[i].row != row { return .None }
+    let c = cards[i]
+    if dy < c.top + 3.0 || dy > c.top + c.height - 3.0 { return .None }
+    .Some(i)
+}
+
+fn State.selected_card(s: State) -> Option<u64> {
+    let row = s.buf.file_selection(s.laid.page)?
+    let i = card_index(s.laid.cards, row)
+    if i < s.laid.cards.len() && s.laid.cards[i].row == row { .Some(i) } else { .None }
+}
+
+priv fn read_info(host: u64, dir: str, link: chum.media.Link) -> FileInfo needs { chum.Mac } {
+    let info: [u64; 4] = [0; 4]
+    let present = chum.Mac.file_info(host, dir, link.name, if link.image { 1 } else { 0 }, mut info) == 1
+    FileInfo { checked: true, present, bytes: info[0], ticket: info[1], inode: info[2], modified: info[3], decoded: !present }
+}
+
+/// Returning from Quick Look or switching apps should not flash a placeholder
+/// for every unchanged image. Revalidate without allocating a new texture.
+priv fn current_file(dir: str, name: str, old: FileInfo) -> bool needs { chum.Mac } {
+    let info: [u64; 4] = [0; 4]
+    if !old.present || chum.Mac.file_info(0, dir, name, 0, mut info) == 0 { return false }
+    info[0] == old.bytes && info[2] == old.inode && info[3] == old.modified
+}
+
+/// The attachments close to what's showing, on whichever pages are.
+fn State.near_files(s: State) -> Vec<chum.media.Link> {
+    let out: Vec<chum.media.Link> = []
+    if !(s.mode is .Read) {
+        let cards = s.laid.cards
+        let i = card_index(cards, row_for(cards, s.metrics().line, s.scroll - TOP - 320.0))
+        while i < cards.len() && cards[i].top <= s.scroll - TOP + s.h + 320.0 { out.push(cards[i].link.clone()); i += 1 }
+    }
+    if !(s.mode is .Write) && !s.leaf.rows.places.is_empty() {
+        let i = s.leaf.rows.line_at_y(s.read - TOP - 320.0)
+        while i < s.leaf.rows.places.len() && s.leaf.rows.places[i].top <= s.read - TOP + s.h + 320.0 {
+            if s.leaf_link(i) is .Some(link) && !out.contains(link) { out.push(link.clone()) }
+            i += 1
+        }
+    }
+    out
+}
+
+/// Load pictures close to the viewport. The native worker wakes the runner
+/// when a thumbnail is ready. There is no timer or background polling loop.
+/// Retain dimensions when evicting so scrolling back doesn't move the text.
+fn State.sync_files(mut s: State) -> bool needs { ui.WindowHost, chum.Mac } {
+    if s.host == 0 { return false }
+    let cards = s.laid.cards
+    if cards.is_empty() && s.files.len() == 0 { return false }
+    let want = s.near_files()
+    let near: Set<str> = Set.new()
+    for link in want { let _ = near.insert(link.name.clone()) }
+    let reset = s.reset_files || cards.is_empty()
+    let drop: Vec<str> = []
+    let forget: Vec<str> = []
+    for key in s.files.keys_view() {
+        let info = s.files.get(key) ?? FileInfo {}
+        if near.contains(key) && (!reset || current_file(s.dir, key, info)) { continue }
+        if reset { forget.push(key.clone()) }
+        if info.texture != 0 || info.ticket != 0 {
+            if info.texture != 0 { let _ = ui.WindowHost.release_image(s.host, info.texture.to_u64()) }
+            if info.ticket != 0 {
+                let empty: [u64; 1] = [0]
+                let _ = chum.Mac.take_thumbnail(0, info.ticket, mut empty)
+            }
+            if !reset { drop.push(key.clone()) }
+        }
+    }
+    for key in forget { let _ = s.files.remove(key) }
+    s.reset_files = false
+    for key in drop {
+        let prev = s.files.get(key) ?? FileInfo {}
+        s.files.insert(key.clone(), FileInfo { texture: 0, ticket: 0, decoded: false, ..prev })
+    }
+    let changed = reset
+    for link in want {
+        let prev = s.files.get(link.name) ?? FileInfo {}
+        if prev.ticket != 0 {
+            let got: [u64; 3] = [0; 3]
+            if chum.Mac.take_thumbnail(s.host, prev.ticket, mut got) == 0 { continue }
+            s.files.insert(link.name.clone(), FileInfo {
+                ticket: 0, decoded: true, w: got[0], h: got[1], texture: got[2].to_u32(), ..prev
+            })
+            changed = true
+            continue
+        }
+        if prev.checked && (!link.image || prev.decoded) { continue }
+        let item = read_info(s.host, s.dir, link)
+        s.files.insert(link.name.clone(), FileInfo { w: prev.w, h: prev.h, ..item })
+        changed = true
+    }
+    if changed {
+        let g = s.metrics()
+        let row = s.laid.page.row_at(s.buf.at)
+        let old = row_y(s.laid.cards, g.line, row)
+        let visible = old + TOP - s.scroll >= BAR && old + TOP - s.scroll <= g.h - FOOT
+        s.laid.cards = layout_cards(s, s.buf.text, s.laid.page, g)
+        if visible && s.scroll != 0.0 { s.scroll += row_y(s.laid.cards, g.line, row) - old }
+        let (lo, hi) = s.limits(s.metrics(), s.laid.page.rows.len())
+        s.scroll = std.f32.max(lo, std.f32.min(hi, s.scroll))
+        s.files_rev += 1
+        s.typeset()
+    }
+    changed
+}
+
+fn State.file_command(mut s: State, action: u32) needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
+    let .Some(i) = s.selected_card() else { s.tell("Select a file first"); return }
+    let name = s.laid.cards[i].link.name.clone()
+    if action == 1 { s.save() }
+    if chum.Mac.file_action(s.host, s.dir, name, action) == 0 {
+        s.tell("Can’t access this file")
+        s.reset_files = true
+    } else if action == 3 {
+        s.tell("Copied file")
+    }
+}
+
+/// Insert an entire picker/paste/drop batch with one undo step. A failure or a
+/// cancelled picker leaves both text and selection untouched.
+fn State.insert_files(mut s: State, lines: str, failed: u64, drop: Option<(f32, f32)>) needs { ui.WindowHost } {
+    if !lines.is_empty() {
+        s.close_panel()
+        s.compose = ""
+        s.drag = .None
+        if drop is .Some(pt) {
+            let i = s.offset(pt.0, pt.1)
+            s.buf.place(i, false)
+        }
+        s.buf.attach(lines)
+        s.touched()
+        s.chrome = true
+        s.reveal(false)
+    }
+    if failed > 0 {
+        s.tell(if failed == 1 { "Couldn’t attach 1 item" } else { "Couldn’t attach $failed items" })
+    }
+}
+
+fn State.collect(mut s: State, kind: u32) -> bool needs { ui.WindowHost, chum.Mac } {
+    let point: [f32; 2] = [0.0, 0.0]
+    let n = chum.Mac.collect(s.host, kind, mut point)
+    if n == 0 { return false }
+    let lines: str = ""
+    let failed: u64 = 0
+    for _ in 0..n {
+        if chum.media.store(s.dir, "") is .Some(link) {
+            if !lines.is_empty() { lines.push("\n") }
+            lines.push(link.markdown())
+        } else { failed += 1 }
+    }
+    let drop: Option<(f32, f32)> = if kind == 2 { .Some((point[0] - s.side_w(), point[1])) } else { .None }
+    s.insert_files(lines, failed, drop)
+    true
+}
+
+/// If Find lands inside a file's folded Markdown, select the file as a
+/// whole. Otherwise typing over a match could silently damage its path.
+fn State.select_match(mut s: State, m: chum.edit.Span) {
+    if s.laid.page.files.is_empty() { s.buf.select(m); return }
+    let a = s.laid.page.rows[s.laid.page.row_at(m.lo)]
+    let b = s.laid.page.rows[s.laid.page.row_at(m.hi)]
+    let lo = if s.laid.page.paras[a.para].block is .Attachment { a.start } else { m.lo }
+    let hi = if s.laid.page.paras[b.para].block is .Attachment && m.hi > b.start { b.end } else { m.hi }
+    s.buf.select(chum.edit.Span { lo, hi })
+}
+
+
+/// File paths don't contribute to writing statistics. Skip complete folded
+/// rows, preserving the normal fast path for text-only notes.
+priv fn writing_count(text: str, page: chum.flow.Page, span: chum.edit.Span, chars: bool) -> u64 {
+    let count: u64 = 0
+    let from = span.lo
+    for row in page.files {
+        let r = page.rows[row]
+        if r.end <= from { continue }
+        if r.start >= span.hi { break }
+        if from < r.start {
+            let part: view str = text[from..r.start]
+            count += if chars { std.text.grapheme_count(part) } else { chum.edit.count_words(part) }
+        }
+        from = std.num.min(span.hi, r.end)
+    }
+    let last: view str = text[from..span.hi]
+    count + (if chars { std.text.grapheme_count(last) } else { chum.edit.count_words(last) })
+}
+
+/// A filename normally occurs twice in the Markdown, once in the label and
+/// once in the destination. There is only one visible match to step through.
+priv fn file_matches(text: str, p: chum.flow.Page, query: str) -> Vec<chum.edit.Span> {
+    let all = chum.find.all(text, query)
+    if p.files.is_empty() || all.is_empty() { return all }
+    let result: Vec<chum.edit.Span> = []
+    for m in all {
+        let r = p.rows[p.row_at(m.lo)]
+        if p.paras[r.para].block is .Attachment && m.hi <= r.end {
+            if result.is_empty() || result[result.len() - 1].lo != r.start {
+                result.push(chum.edit.Span { lo: r.start, hi: r.end })
+            }
+        } else { result.push(m) }
+    }
+    result
+}

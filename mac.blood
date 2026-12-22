@@ -1,0 +1,63 @@
+namespace chum
+
+/// The parts of macOS that Blood's libraries don't cover (`mac.m`).
+pub extern service Mac {
+    /// Hides the app and returns the keyboard to the app before it.
+    fn hide() = "chum_mac_hide"
+    /// Brings the app to the front from any other.
+    fn show() = "chum_mac_show"
+    /// 1 when the Mac is set to Dark.
+    fn dark() -> u32 = "chum_mac_dark"
+    /// 1 when Reduce Motion is on.
+    fn reduce_motion() -> u32 = "chum_mac_reduce_motion"
+    /// Writes the start and end byte of each misspelling into `out` and returns how many there are.
+    fn typos(text: [u8], mut out: [u64]) -> u64 = "chum_mac_typos"
+    /// Writes up to five fixes for the word at `lo..hi`, one per line, and returns their length.
+    fn guesses(text: [u8], lo: u64, hi: u64, mut out: [u8]) -> u64 = "chum_mac_guesses"
+    fn learn(word: [u8]) = "chum_mac_learn"
+    fn ignore(word: [u8]) = "chum_mac_ignore"
+    /// Shows the right-click menu and waits for a choice (`MENU_*` in app.blood).
+    fn menu(x: f32, y: f32, guesses: [u8], flags: u32) -> u32 = "chum_mac_menu"
+    /// Sends right clicks to window `host` as its own events.
+    fn watch_right_clicks(host: u64) = "chum_mac_watch_right_clicks"
+    /// Keeps the window above other apps, or stops. The first call also restores its place.
+    fn float(on: u32) = "chum_mac_float"
+    /// The tallest the window may grow by itself, or 0 with no window.
+    fn max_height() -> f32 = "chum_mac_max_height"
+    /// The height someone last gave the window, by dragging it or any other way, or 0 if that
+    /// hasn't happened since the last call.
+    fn chosen_height() -> f32 = "chum_mac_chosen_height"
+    /// Makes the window `h` points tall. Returns the height, or 0 with no window to change.
+    fn fit(h: f32) -> f32 = "chum_mac_fit"
+    /// Makes the window `w` points wide, holding its left edge (0), its middle (0.5) or its right
+    /// edge (1) in place. Returns the width, or 0 with no window to change.
+    fn widen(w: f32, hold: f32) -> f32 = "chum_mac_widen"
+    /// 1 from when the window starts to fill the screen until it's done coming back.
+    fn full_screen() -> u32 = "chum_mac_full_screen"
+    fn toggle_full_screen() = "chum_mac_toggle_full_screen"
+    /// 1 while someone is dragging the window's edge.
+    fn live_resizing() -> u32 = "chum_mac_live_resizing"
+    /// Shows or hides the red, yellow and green buttons.
+    fn lights(on: u32) = "chum_mac_lights"
+    /// Shows a file in Finder.
+    fn reveal(path: [u8]) = "chum_mac_reveal"
+    /// Opens a web or mail address. Returns 0 for anything else.
+    fn open_link(url: [u8]) -> u32 = "chum_mac_open_link"
+    /// 1 when macOS lets Chum watch the keyboard and read selected text.
+    fn trusted() -> u32 = "chum_mac_trusted"
+    fn ask_trust() = "chum_mac_ask_trust"
+    /// Starts or stops watching for double-tapped Shift. Returns 1 while watching.
+    fn gestures(on: u32) -> u32 = "chum_mac_gestures"
+    /// Copies the last swabbed text into `out`, or returns its length when `out` is empty.
+    fn swabbed(mut out: [u8]) -> u64 = "chum_mac_swabbed"
+    /// Picker (0), pasteboard (1) or a drop (2). Returns batch length and drop point.
+    fn collect(host: u64, kind: u32, mut point: [f32]) -> u64 = "chum_mac_collect"
+    /// Store an explicit local file, or the next collected item when path is empty.
+    fn store_file(dir: [u8], path: [u8], mut out: [u8]) -> u64 = "chum_mac_store_file"
+    /// Byte size, background thumbnail request, inode and modification time.
+    fn file_info(host: u64, dir: [u8], name: [u8], image: u32, mut out: [u64]) -> u32 = "chum_mac_file_info"
+    /// Takes a finished thumbnail (width, height, GPU handle), or cancels with host zero.
+    fn take_thumbnail(host: u64, ticket: u64, mut out: [u64]) -> u32 = "chum_mac_take_thumbnail"
+    /// Preview in a dialog (1), reveal (2) or copy the file (3). Never launches a file.
+    fn file_action(host: u64, dir: [u8], name: [u8], action: u32) -> u32 = "chum_mac_file_action"
+}

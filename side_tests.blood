@@ -1,0 +1,214 @@
+namespace chum.app
+
+/// Stands in for macOS giving the window a new width.
+priv fn resize(g: Rig, w: f32) needs { ui.WindowHost } {
+    ui.WindowHost.set_logical_size(g.s.host, w.to_u32(), g.s.h.to_u32())
+    post(g, ui.engine.EV_RESIZE, 0, (w * 16.0).to_i64(), (g.s.h * 16.0).to_i64())
+}
+
+/// Turns the sidebar on a screen with room, where the window gets `more` points wider for it.
+priv fn turn(mut g: Rig, more: f32) needs { ui.WindowHost } {
+    g.s.w += more
+    g.s.grown = more > 0.0
+    g.s.turn_sidebar(more)
+    resize(g, g.s.w)
+}
+
+/// The middle of a sidebar row, counting from the top.
+priv fn row_mid(i: u64) -> i64 { (BAR + i.to_f32() * (NOTE_ROW + SIDE_GAP) + NOTE_ROW / 2.0).to_i64() }
+
+priv fn move_to(g: Rig, x: i64, y: i64) needs { ui.WindowHost } { post(g, ui.engine.EV_MOVE, 0, x * 16, y * 16) }
+
+/// `seed`, with six more notes between its two.
+priv fn seed_many(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    seed(dir)?
+    for i in 1..=6u64 {
+        std.time.sleep(std.time.millis(12))
+        chum.library.save(dir, std.path.join(dir, "n$i.md"), "# Trip idea $i\n\nSomewhere with a long beach and a short flight, for once.")?
+    }
+    std.time.sleep(std.time.millis(12))
+    chum.library.save(dir, std.path.join(dir, "b.md"), SAMPLE)?
+}
+
+test "the sidebar opens beside a note without disturbing it, and opens others" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-side")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "notes")
+        seed_many(dir)?
+        let g = rig(dir, std.path.join(tmp.path(), "settings.json"))
+        assert !g.s.sidebar && g.s.buf.text == SAMPLE
+        let tall = g.s.h
+        let cols = g.s.laid.cols
+        turn(mut g, SIDE)
+        run_for(mut g, 60)
+        assert g.s.sidebar && g.s.w == WIDTH + SIDE && g.s.h == tall && g.s.laid.cols == cols
+        shot(g, "40-sidebar")
+        // A click opens a note and leaves the keyboard with the text.
+        click(g, 120, row_mid(7))
+        run_for(mut g, 60)
+        assert g.s.buf.text.starts_with("# Groceries") && g.s.page_on
+        // The window shrinks with the note, but not past a useful stretch of the list.
+        assert g.s.h == SIDE_H && g.s.h < tall
+        shot(g, "41-sidebar-short")
+        write(g, " today")
+        run_for(mut g, 60)
+        assert g.s.buf.text.ends_with("Plain yoghurt today")
+        // Clicks in the note still land where they look: this is the box of "Coffee".
+        let page = g.s.metrics()
+        click(g, (SIDE + page.left + page.unit * 7.0).to_i64(), (TOP + page.line * 2.5).to_i64())
+        run_for(mut g, 60)
+        assert g.s.buf.text.contains("- [x] Coffee")
+        // Blank space around the list doesn't take the keyboard, and Command-[ goes back.
+        click(g, 120, BAR.to_i64() - 4)
+        run_for(mut g, 60)
+        assert g.s.page_on
+        key(g, '[', 1)
+        run_for(mut g, 60)
+        assert g.s.buf.text == SAMPLE
+        turn(mut g, -SIDE)
+        run_for(mut g, 60)
+        assert !g.s.sidebar && g.s.w == WIDTH && g.s.h == tall && g.s.laid.cols == cols
+        g.r.close()
+    }
+}
+
+test "the sidebar takes its room from the note when the window can’t grow, and is remembered" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-side")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "notes")
+        seed_many(dir)?
+        let g = rig(dir, std.path.join(tmp.path(), "settings.json"))
+        g.s.fit = false
+        g.s.tall = 520.0
+        resize(g, 800.0)
+        run_for(mut g, 60)
+        let cols = g.s.laid.cols
+        // What's being read, a third of the way down, stays there when the text wraps differently.
+        g.s.scroll = 120.0
+        let y = g.s.share(false) * 520.0
+        let reading = g.s.point_at(false, g.s.scroll + y - TOP).line
+        // Offscreen there's no window to widen, just as in full screen.
+        key(g, 's', 9)
+        run_for(mut g, 80)
+        shot(g, "42-sidebar-sliding")
+        run_for(mut g, 500)
+        assert g.s.sidebar && g.s.w == 800.0 && g.s.h == 520.0 && g.s.laid.cols < cols
+        assert g.s.point_at(false, g.s.scroll + y - TOP).line == reading
+        shot(g, "43-sidebar-wide")
+        let again = State { dir: dir.clone(), prefs: g.s.prefs.clone() }
+        again.recall()
+        assert again.sidebar && again.w == 800.0
+        // Pinned notes come first, and a new note has a place before it's saved.
+        key(g, 'p', 3)
+        key(g, 'n', 1)
+        g.s.light = false
+        run_for(mut g, 60)
+        assert g.s.pins == ["b.md"] && !g.s.is_listed()
+        shot(g, "44-sidebar-new-dark")
+        click(g, 120, row_mid(1))
+        run_for(mut g, 60)
+        assert g.s.buf.text == SAMPLE
+        // Pop-ups stay centred on the note.
+        key(g, 'p', 1)
+        run_for(mut g, 200)
+        shot(g, "45-sidebar-popup")
+        key(g, 27, 0)
+        key(g, 's', 9)
+        run_for(mut g, 500)
+        assert !g.s.sidebar && g.s.laid.cols == cols
+        g.r.close()
+    }
+}
+
+test "beside the sidebar, the narrowest note keeps its buttons and the pointer its shape" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-side")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "notes")
+        seed(dir)?
+        let g = rig(dir, "")
+        g.s.focus = .Paragraph
+        resize(g, MIN_W)
+        run_for(mut g, 40)
+        turn(mut g, SIDE)
+        run_for(mut g, 60)
+        assert g.s.min_w() == MIN_W + SIDE && g.s.page_w() == MIN_W
+        shot(g, "46-sidebar-narrow")
+        move_to(g, (SIDE + 100.0).to_i64(), 120)
+        run_for(mut g, 40)
+        assert g.s.over_text && g.s.lights
+        // Straight from the text onto a note in the list.
+        move_to(g, 100, row_mid(1))
+        run_for(mut g, 40)
+        assert !g.s.over_text && g.s.lights
+        shot(g, "47-sidebar-hover")
+        turn(mut g, -SIDE)
+        run_for(mut g, 40)
+        assert !g.s.lights
+        g.r.close()
+    }
+}
+
+/// Clicks where a word is drawn, on the page that has the caret, and says whether the caret went there.
+priv fn lands(mut g: Rig, word: str) -> bool needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
+    let at = (g.s.buf.text.find(word) catch { NotFound { .. } => 0 }) + 2
+    let p = g.s.spot(at)
+    click(g, (g.s.side_w() + p.x + 1.0).to_i64(), (p.y + p.h / 2.0).to_i64())
+    run_for(mut g, 60)
+    g.s.buf.at == at
+}
+
+test "the sidebar sits beside the Markdown, the rendered page, and both" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-side")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "notes")
+        seed_many(dir)?
+        let g = rig(dir, "")
+        g.s.fit = false
+        g.s.tall = 640.0
+        resize(g, 1180.0)
+        run_for(mut g, 60)
+        key(g, 's', 9)
+        run_for(mut g, 500)
+        assert g.s.page_w() == 932.0 && lands(mut g, "machine")
+        key(g, 'r', 3)
+        run_for(mut g, 200)
+        assert g.s.mode is .Split && g.s.sidebar && g.s.leaf.rows.width == 466.0
+        assert lands(mut g, "machine") && !g.s.rendered()
+        // The same word on the right-hand page.
+        g.s.inside = true
+        assert lands(mut g, "cleanly") && g.s.rendered()
+        shot(g, "48-sidebar-split")
+        g.s.light = false
+        run_for(mut g, 60)
+        shot(g, "49-sidebar-split-dark")
+        g.s.light = true
+        key(g, 'r', 3)
+        run_for(mut g, 200)
+        assert g.s.mode is .Read && g.s.leaf.rows.width == 932.0 && lands(mut g, "machine")
+        shot(g, "50-sidebar-full")
+        // A note opened from the list shows the same way.
+        click(g, 120, row_mid(7))
+        run_for(mut g, 100)
+        assert g.s.mode is .Read && g.s.buf.text.starts_with("# Groceries")
+        key(g, 's', 9)
+        run_for(mut g, 500)
+        assert !g.s.sidebar && g.s.leaf.rows.width == 1180.0
+        g.r.close()
+    }
+}
+
+test "a split window with the sidebar goes back to the note’s own width" {
+    provide { std.sys.MemFs } {
+        let old = chum.settings.Settings { layout: chum.settings.LAYOUT, width: 808, height: 300, text_size: 16, focus: 0, mode: 1, sidebar: true }
+        chum.settings.write("a/settings.json", old)?
+        let s = State { dir: "unused", prefs: "a/settings.json" }
+        s.recall()
+        assert s.sidebar && s.page_w() == SPLIT_W && s.narrow == WIDTH && s.min_w() == MIN_W + SIDE
+        s.remember()
+        assert chum.settings.read("a/settings.json") is .Some(p) && p.width == 808 && p.sidebar
+    }
+}

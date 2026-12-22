@@ -1,0 +1,15 @@
+namespace chum.settings
+
+test "settings survive a round trip and ignore a broken file" {
+    provide { std.sys.MemFs } {
+        let s = Settings { layout: 2, width: 900, height: 640, text_size: 20, focus: 1, spelling: false, on_top: false, fit: false, gestures: true, sidebar: true, pins: ["Bucket.md", "a b.md"] }
+        write("a/b/settings.json", s)?
+        assert read("a/b/settings.json") == .Some(s)
+        std.sys.write_text("bad.json", "{")?
+        assert read("bad.json") is .None
+        assert read("missing.json") is .None
+        // A file from an earlier version keeps what still applies.
+        std.sys.write_text("old.json", "{\"width\":800,\"height\":600,\"text_size\":18,\"focus\":0,\"library\":false}")?
+        assert read("old.json") is .Some(p) && p.width == 800 && p.spelling && p.on_top && p.layout == 1 && !p.sidebar && p.pins.is_empty()
+    }
+}

@@ -1,0 +1,35 @@
+/// Finds misspelled words, leaving out code, links and Markdown's own marks.
+namespace chum.proof
+
+/// The paragraph with everything that isn't prose turned to spaces, so offsets still line up.
+priv fn prose(text: str, p: chum.flow.Para) -> std.bytes.Bytes {
+    let inks: Vec<chum.md.Ink> = []
+    chum.md.style(text, p, mut inks)
+    let out = std.bytes.Bytes.with_capacity(p.end - p.start)
+    for k in inks {
+        if k.tone is .Text { out.push_str(text[k.start..k.end]) } else { for _ in k.start..k.end { out.push_byte(' ') } }
+    }
+    out
+}
+
+/// The misspelled words in paragraph `p`.
+pub fn check(text: str, p: chum.flow.Para) -> Vec<chum.edit.Span> needs { chum.Mac } {
+    let out: Vec<chum.edit.Span> = []
+    if p.block is .Code | .Rule | .Attachment || p.start == p.end { return out }
+    let found: [u64; 128] = [0; 128]
+    let words = prose(text, p)
+    let n = chum.Mac.typos(words, mut found)
+    for i in 0..n { out.push(chum.edit.Span { lo: p.start + found[i * 2], hi: p.start + found[i * 2 + 1] }) }
+    out
+}
+
+/// Moves spans along after an edit and drops any word the edit touched.
+pub fn shift(mut spans: Vec<chum.edit.Span>, c: chum.edit.Splice) {
+    spans.retain { t => t.hi < c.at || t.lo > c.at + c.cut }
+    for t in mut spans {
+        if t.lo > c.at + c.cut {
+            t.lo = t.lo + c.add - c.cut
+            t.hi = t.hi + c.add - c.cut
+        }
+    }
+}

@@ -1,0 +1,239 @@
+/// Styles Markdown in place: the marks stay visible, quieter than the words they shape.
+namespace chum.md
+
+@derive(Copy, Eq, Show)
+pub enum Tone {
+    Text
+    /// Markers, link addresses and struck-out words.
+    Quiet
+    Code
+    /// A task's box, drawn as a shape rather than as brackets.
+    Box
+}
+
+/// A styled stretch of the note.
+@derive(Copy, Eq, Show)
+pub struct Ink {
+    pub start: u64
+    pub end: u64
+    pub bold: bool = false
+    pub italic: bool = false
+    pub tone: Tone = .Text
+    /// Whether it's highlighted, like `==this==`.
+    pub lit: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Style { Bold, Italic, Strike, Code, Lit, Link, Image, Escape }
+
+/// Words and the marks around them: `lo..from` opens, `from..to` is what's marked, `to..hi` closes.
+@derive(Copy, Eq, Show)
+pub struct Mark {
+    pub style: Style
+    pub lo: u64
+    pub from: u64
+    pub to: u64
+    pub hi: u64
+}
+
+priv fn put(mut out: Vec<Ink>, ink: Ink) {
+    if ink.end <= ink.start { return }
+    let n = out.len()
+    if n > 0 {
+        let p = out[n - 1]
+        if p.end == ink.start && p.bold == ink.bold && p.italic == ink.italic && p.tone == ink.tone && p.lit == ink.lit {
+            out[n - 1].end = ink.end
+            return
+        }
+    }
+    out.push(ink)
+}
+
+priv fn is_space(text: str, at: u64) -> bool { text.byte(at) == ' ' || text.byte(at) == '\t' }
+
+priv fn is_letter(b: u8) -> bool {
+    b >= 0x80 || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Where the `n`-byte run of `c` that closes one opened just before `from` starts. A run of three
+/// closes both styles, the `inner` one first.
+priv fn closing(text: str, from: u64, end: u64, c: u8, n: u64, inner: bool) -> Option<u64> {
+    if from >= end || is_space(text, from) { return .None }
+    let i = from
+    while i < end {
+        if text.byte(i) == '\\' { i += 2; continue }
+        if text.byte(i) != c { i += 1; continue }
+        let run: u64 = 0
+        while i + run < end && text.byte(i + run) == c { run += 1 }
+        let mid_word = c == '_' && i + run < end && is_letter(text.byte(i + run))
+        if i > from && !is_space(text, i - 1) && !mid_word && (run == n || run == 3) {
+            return .Some(if inner { i } else { i + run - n })
+        }
+        i += run
+    }
+    .None
+}
+
+/// Appends the styles for one paragraph, covering all of it in order.
+pub fn style(text: str, p: chum.flow.Para, mut out: Vec<Ink>) {
+    if p.block is .Rule { put(mut out, Ink { start: p.start, end: p.end, tone: .Quiet }); return }
+    let body = p.start + p.mark
+    if p.block is .Code {
+        put(mut out, Ink { start: p.start, end: body, tone: .Quiet })
+        put(mut out, Ink { start: body, end: p.end, tone: .Code })
+        return
+    }
+    let head = p.block is .Heading
+    let box = chum.flow.box_at(text, p)
+    if box is .Some(i) {
+        put(mut out, Ink { start: p.start, end: i - 1, tone: .Quiet })
+        put(mut out, Ink { start: i - 1, end: i + 2, tone: .Box })
+        put(mut out, Ink { start: i + 2, end: body, tone: .Quiet })
+    } else {
+        put(mut out, Ink { start: p.start, end: body, bold: head, tone: .Quiet })
+    }
+    // A finished task steps back so the open ones stand out.
+    if box is .Some(i) && text.byte(i) != ' ' {
+        put(mut out, Ink { start: body, end: p.end, tone: .Quiet })
+        return
+    }
+    let marks: Vec<Mark> = []
+    inline(text, body, p.end, head, mut out, mut marks)
+}
+
+/// The pairs of marks in `text[body..end]`, which must be within one line.
+pub fn marks(text: str, body: u64, end: u64) -> Vec<Mark> {
+    let inks: Vec<Ink> = []
+    let out: Vec<Mark> = []
+    inline(text, body, end, false, mut inks, mut out)
+    out
+}
+
+/// Styles the words of one line, and finds the marks that shape them.
+priv fn inline(text: str, body: u64, end: u64, head: bool, mut out: Vec<Ink>, mut marks: Vec<Mark>) {
+    let bold_end: Option<u64> = .None
+    let italic_end: Option<u64> = .None
+    let lit_end: Option<u64> = .None
+    let i = body
+    while i < end {
+        let bold = head || bold_end is .Some(_)
+        let italic = italic_end is .Some(_)
+        let c = text.byte(i)
+        let lit = lit_end is .Some(_)
+        let quiet = Ink { start: i, end: i, bold, italic, tone: .Quiet, lit }
+        if lit_end == .Some(i) {
+            put(mut out, Ink { end: i + 2, ..quiet })
+            lit_end = .None
+            i += 2
+            continue
+        }
+        if c == '=' && !lit && i + 2 < end && text.byte(i + 1) == '=' && closing(text, i + 2, end, '=', 2, false) is .Some(stop) {
+            put(mut out, Ink { end: i + 2, lit: true, ..quiet })
+            marks.push(Mark { style: .Lit, lo: i, from: i + 2, to: stop, hi: stop + 2 })
+            lit_end = .Some(stop)
+            i += 2
+            continue
+        }
+        if bold_end == .Some(i) {
+            put(mut out, Ink { end: i + 2, ..quiet })
+            bold_end = .None
+            i += 2
+            continue
+        }
+        if italic_end == .Some(i) {
+            put(mut out, Ink { end: i + 1, ..quiet })
+            italic_end = .None
+            i += 1
+            continue
+        }
+        if c == '\\' && i + 1 < end && !is_letter(text.byte(i + 1)) {
+            put(mut out, Ink { end: i + 1, ..quiet })
+            put(mut out, Ink { start: i + 1, end: i + 2, bold, italic, lit })
+            marks.push(Mark { style: .Escape, lo: i, from: i + 1, to: i + 2, hi: i + 2 })
+            i += 2
+            continue
+        }
+        if c == '`' {
+            let stop = text.find_from("`", i + 1) ?? end
+            if stop < end {
+                put(mut out, Ink { end: i + 1, ..quiet })
+                put(mut out, Ink { start: i + 1, end: stop, bold, italic, tone: .Code, lit })
+                put(mut out, Ink { start: stop, end: stop + 1, ..quiet })
+                marks.push(Mark { style: .Code, lo: i, from: i + 1, to: stop, hi: stop + 1 })
+                i = stop + 1
+                continue
+            }
+        }
+        if c == '~' && i + 2 < end && text.byte(i + 1) == '~' && closing(text, i + 2, end, '~', 2, false) is .Some(stop) {
+            put(mut out, Ink { end: stop + 2, ..quiet })
+            marks.push(Mark { style: .Strike, lo: i, from: i + 2, to: stop, hi: stop + 2 })
+            i = stop + 2
+            continue
+        }
+        if c == '*' || c == '_' {
+            let inner = c == '_' && i > body && is_letter(text.byte(i - 1))
+            if !inner && bold_end is .None && i + 2 < end && text.byte(i + 1) == c {
+                if closing(text, i + 2, end, c, 2, italic) is .Some(stop) {
+                    put(mut out, Ink { end: i + 2, bold: true, ..quiet })
+                    marks.push(Mark { style: .Bold, lo: i, from: i + 2, to: stop, hi: stop + 2 })
+                    bold_end = .Some(stop)
+                    i += 2
+                    continue
+                }
+            }
+            if !inner && italic_end is .None && i + 1 < end && closing(text, i + 1, end, c, 1, bold_end is .Some(_)) is .Some(stop) {
+                put(mut out, Ink { end: i + 1, italic: true, ..quiet })
+                marks.push(Mark { style: .Italic, lo: i, from: i + 1, to: stop, hi: stop + 1 })
+                italic_end = .Some(stop)
+                i += 1
+                continue
+            }
+        }
+        if c == '[' {
+            let mid = text.find_from("](", i) ?? end
+            let stop = if mid < end { text.find_from(")", mid) ?? end } else { end }
+            if stop < end {
+                put(mut out, Ink { end: i + 1, ..quiet })
+                put(mut out, Ink { start: i + 1, end: mid, bold, italic, lit })
+                put(mut out, Ink { start: mid, end: stop + 1, ..quiet })
+                let image = i > body && text.byte(i - 1) == '!'
+                marks.push(Mark { style: if image { .Image } else { .Link }, lo: if image { i - 1 } else { i }, from: i + 1, to: mid, hi: stop + 1 })
+                i = stop + 1
+                continue
+            }
+        }
+        let next = i + 1
+        while next < end && !text.is_char_boundary(next) { next += 1 }
+        put(mut out, Ink { start: i, end: next, bold, italic, lit })
+        i = next
+    }
+}
+
+/// The words of a line without its Markdown, for titles and previews.
+pub fn strip(line: str) -> str {
+    if chum.media.parse(line) is .Some(link) { return link.label.clone() }
+    let page = chum.flow.page(line, 1_000_000, 0)
+    let p = page.paras[0]
+    // Style a finished task as an open one, or its words would count as marks.
+    if chum.flow.box_at(line, p) is .Some(_) { return strip(line[p.mark..].clone()) }
+    let inks: Vec<Ink> = []
+    style(line, p, mut inks)
+    let out: str = ""
+    for k in inks { if k.tone is .Text | .Code { out.push(line[k.start..k.end]) } }
+    out.trim()
+}
+
+/// The whole note without its Markdown. Lists keep a dash.
+pub fn plain(text: str) -> str {
+    let out: str = ""
+    let page = chum.flow.page(text, 1_000_000, 0)
+    for i in 0..page.paras.len() {
+        let p = page.paras[i]
+        if i > 0 { out.push("\n") }
+        let line = text[p.start..p.end].clone()
+        if p.block is .Code { if p.mark == 0 { out.push(line) }; continue }
+        if p.block is .Item { out.push("- ") }
+        out.push(strip(line))
+    }
+    out
+}

@@ -1,0 +1,60 @@
+/// Finds text in notes, ignoring case.
+namespace chum.find
+
+priv fn is_ascii(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) >= 0x80 { return false } }
+    true
+}
+
+/// The match for `query` that starts exactly at byte `at`, if there is one.
+priv fn match_at(text: str, query: str, at: u64) -> Option<chum.edit.Span> {
+    let i = at
+    let j: u64 = 0
+    while j < query.len() {
+        if i >= text.len() { return .None }
+        let a = std.text.decode_char(text, i)
+        let b = std.text.decode_char(query, j)
+        if std.text.fold_char(a.c) != std.text.fold_char(b.c) { return .None }
+        i += a.len
+        j += b.len
+    }
+    .Some(chum.edit.Span { lo: at, hi: i })
+}
+
+/// The first match at or after byte `from`.
+pub fn first(text: str, query: str, from: u64) -> Option<chum.edit.Span> {
+    if query.is_empty() { return .None }
+    if is_ascii(query) {
+        let lo = (try std.text.find_fold_from(text, query, from)).ok()?
+        return .Some(chum.edit.Span { lo, hi: lo + query.len() })
+    }
+    let at = from
+    while at < text.len() {
+        if match_at(text, query, at) is .Some(s) { return .Some(s) }
+        at += std.text.decode_char(text, at).len
+    }
+    .None
+}
+
+/// Every match, in order, without overlaps.
+pub fn all(text: str, query: str) -> Vec<chum.edit.Span> {
+    let out: Vec<chum.edit.Span> = []
+    let at: u64 = 0
+    while first(text, query, at) is .Some(s) {
+        out.push(s)
+        at = s.hi
+    }
+    out
+}
+
+/// The match after `here`, or before it if `back`, going round at either end.
+pub fn step(marks: Vec<chum.edit.Span>, here: chum.edit.Span, back: bool) -> Option<chum.edit.Span> {
+    let n = marks.len()
+    if n == 0 { return .None }
+    if back {
+        for i in 0..n { if marks[n - 1 - i].lo < here.lo { return .Some(marks[n - 1 - i]) } }
+        return .Some(marks[n - 1])
+    }
+    for m in marks { if m.lo >= here.hi { return .Some(m) } }
+    .Some(marks[0])
+}

@@ -1,0 +1,871 @@
+/// Drives the whole app offscreen with real key and mouse events.
+/// Set `CHUM_SHOTS` to a folder to keep a screenshot of each step.
+namespace chum.app
+
+priv struct Rig {
+    r: ui.app.Runner<ui.app.Main, Msg>
+    s: State
+    shots: str
+}
+
+/// Runs the app for `ms` milliseconds. With no display attached, the test sends the refresh ticks.
+priv fn run_for(mut g: Rig, ms: u64) needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
+    let t = std.time.Timer.start()
+    while t.elapsed_ms() < ms {
+        g.r.wake_now()
+        if g.s.host != 0 { post(g, ui.engine.EV_TICK, 0, 0, 0) }
+        let _ = g.r.next(mut g.s, shell, { _, s, mut v => draw(s, mut v) }, { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds) })
+        g.s.host = g.r.window_handle(ui.app.MAIN)
+        after_turn(mut g.r, mut g.s)
+        // Offscreen, the test stands in for macOS and gives the window the height it asks for.
+        g.s.lay()
+        if std.f32.abs(g.s.want_h() - g.s.h) >= 1.0 {
+            ui.WindowHost.set_logical_size(g.s.host, g.s.w.to_u32(), g.s.want_h().to_u32())
+            post(g, ui.engine.EV_RESIZE, 0, (g.s.w * 16.0).to_i64(), (g.s.want_h() * 16.0).to_i64())
+        }
+        std.time.sleep(std.time.millis(4))
+    }
+}
+
+priv fn post(g: Rig, kind: u32, mods: u64, a: i64, b: i64) needs { ui.WindowHost } {
+    let _ = ui.WindowHost.post_event(g.s.host, kind.to_u64(), mods, a, b)
+}
+
+/// Presses a key by host code or lowercase letter. `mods` adds 1 for Command, 2 for Shift, 4 for Option.
+priv fn key(g: Rig, code: i64, mods: u64) needs { ui.WindowHost } { post(g, ui.engine.EV_KEY, mods, code, 0) }
+
+priv fn write(g: Rig, text: str) needs { ui.WindowHost } {
+    for c in text.chars() {
+        if c == ' ' { key(g, 32, 0) } else if c == '\n' { key(g, 13, 0) } else { post(g, ui.engine.EV_TEXT, 0, 0, c.to_i64()) }
+    }
+}
+
+priv fn click(g: Rig, x: i64, y: i64) needs { ui.WindowHost } {
+    post(g, ui.engine.EV_MOVE, 0, x * 16, y * 16)
+    post(g, ui.engine.EV_DOWN, 0, x * 16, y * 16)
+    post(g, ui.engine.EV_UP, 0, x * 16, y * 16)
+}
+
+priv fn shot(g: Rig, name: str) needs { ui.WindowHost } {
+    if g.shots.is_empty() { return }
+    assert ui.WindowHost.screenshot(g.s.host, std.bytes.of_str("${g.shots}/$name.png")) == 1
+}
+
+/// Opens the app offscreen on `dir`, focused, with the newest note showing.
+priv fn rig(dir: str, prefs: str) -> Rig needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let s = State { dir: dir.clone(), prefs: prefs.clone() }
+    s.recall()
+    s.start()
+    s.measure()
+    let g = Rig { r: ui.app.Runner.open_headless<ui.app.Main, Msg>(), s: move s, shots: std.sys.Env.var("CHUM_SHOTS") ?? "" }
+    for f in chum.theme.fonts("assets/fonts") { g.r.font(f.0, f.1) }
+    run_for(mut g, 20)
+    post(g, ui.engine.EV_FOCUS, 0, 0, 0)
+    run_for(mut g, 150)
+    g
+}
+
+priv fn seed(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    chum.library.save(dir, std.path.join(dir, "a.md"), "# Groceries\n\n- [ ] Coffee\n- [x] Oranges\n- [ ] Plain yoghurt")?
+    std.time.sleep(std.time.millis(15))
+    chum.library.save(dir, std.path.join(dir, "b.md"), SAMPLE)?
+}
+
+test "typing, focus mode and autosave work through the window" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "notes")
+        seed(dir)?
+        let g = rig(dir, "")
+        assert g.s.buf.text == SAMPLE && g.s.focused && g.s.page_on
+        shot(g, "1-open")
+        key(g, 'd', 1)
+        run_for(mut g, 450)
+        assert g.s.focus is .Sentence
+        shot(g, "2-focus")
+        key(g, 'd', 1)
+        key(g, 'd', 1)
+        key(g, 'n', 1)
+        run_for(mut g, 300)
+        shot(g, "3-blank")
+        assert g.s.h == MIN_H
+        write(g, "# Fresh\n- one\ntwo")
+        run_for(mut g, 700)
+        assert g.s.buf.text == "# Fresh\n- one\n- two"
+        assert std.sys.Fs.read_text(g.s.path)? == "# Fresh\n- one\n- two"
+        // The heading's words, on the first row.
+        let page = geo(g.s.w, g.s.h, SIZE)
+        let x = (page.left + page.unit * 9.0).to_i64()
+        let y = (TOP + page.line * 0.5).to_i64()
+        click(g, x, y)
+        click(g, x, y)
+        run_for(mut g, 60)
+        assert g.s.buf.selected() == "Fresh"
+        key(g, 'i', 1)
+        run_for(mut g, 60)
+        assert g.s.buf.text.starts_with("# *Fresh*\n")
+        key(g, 'z', 1)
+        run_for(mut g, 60)
+        assert g.s.buf.text == "# Fresh\n- one\n- two"
+        // The window grows with the note, and Raycast's keys shape lines.
+        let before = g.s.h
+        key(g, 0xF701, 1)
+        write(g, "\n\nthree\nfour\nfive\nsix")
+        key(g, '9', 3)
+        run_for(mut g, 60)
+        assert g.s.h > before && g.s.buf.text.ends_with("five\n- [ ] six")
+        key(g, '2', 5)
+        run_for(mut g, 60)
+        assert g.s.buf.text.ends_with("five\n## six")
+        g.r.close()
+    }
+}
+
+test "the notes pop-up finds, opens, pins and starts notes" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "notes")
+        seed(dir)?
+        let g = rig(dir, std.path.join(tmp.path(), "settings.json"))
+        let small = g.s.h
+        // Typing straight after the shortcut goes to the pop-up, not the note.
+        key(g, 'p', 1)
+        write(g, "plain")
+        run_for(mut g, 200)
+        assert g.s.query == "plain" && g.s.buf.text == SAMPLE && !g.s.page_on
+        assert g.s.rows.len() == 2
+        shot(g, "4-notes")
+        key(g, 0xF701, 0)
+        key(g, 13, 0)
+        run_for(mut g, 100)
+        assert g.s.panel is .None && g.s.page_on
+        assert g.s.buf.text.starts_with("# Groceries") && g.s.buf.selected() == "Plain"
+        assert g.s.h < small
+        // Escape clears the highlight, and Command-[ goes back.
+        key(g, 27, 0)
+        run_for(mut g, 40)
+        assert g.s.needle.is_empty()
+        key(g, '[', 1)
+        run_for(mut g, 40)
+        assert g.s.buf.text == SAMPLE
+        key(g, ']', 1)
+        run_for(mut g, 40)
+        assert g.s.buf.text.starts_with("# Groceries")
+        // A pinned note comes first and has a number.
+        key(g, 'p', 3)
+        run_for(mut g, 40)
+        key(g, '[', 1)
+        key(g, 'p', 1)
+        run_for(mut g, 200)
+        assert g.s.pins == ["a.md"] && g.s.rows[0].title == "Groceries"
+        g.s.light = false
+        run_for(mut g, 60)
+        shot(g, "5-pinned")
+        g.s.light = true
+        key(g, 27, 0)
+        key(g, '1', 1)
+        run_for(mut g, 60)
+        assert g.s.panel is .None && g.s.buf.text.starts_with("# Groceries")
+        // Return on words that match nothing starts a note with that title.
+        key(g, 'p', 1)
+        write(g, "Zebra facts")
+        run_for(mut g, 60)
+        assert g.s.rows.is_empty()
+        shot(g, "6-none")
+        key(g, 13, 0)
+        write(g, "stripes")
+        run_for(mut g, 60)
+        assert g.s.buf.text == "# Zebra facts\n\nstripes"
+        let again = State { dir: dir.clone(), prefs: g.s.prefs.clone() }
+        again.recall()
+        assert again.pins == ["a.md"]
+        g.r.close()
+    }
+}
+
+test "every action is a few letters away, and find steps through a note" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "notes")
+        seed(dir)?
+        let g = rig(dir, "")
+        key(g, 'k', 1)
+        run_for(mut g, 250)
+        assert g.s.panel is .Actions && actions(g.s).len() > 30
+        shot(g, "7-actions")
+        // Far down the list, the picked row is still in view.
+        for _ in 0..20 { key(g, 0xF701, 0) }
+        run_for(mut g, 350)
+        assert g.s.pick == 20
+        assert g.s.roll > 0.0 && g.s.roll <= 20.0 * ACTION_ROW && g.s.roll + LIST_ROOM >= 21.0 * ACTION_ROW
+        shot(g, "7-actions-down")
+        write(g, "foc mo")
+        run_for(mut g, 60)
+        assert actions(g.s).len() == 1
+        key(g, 13, 0)
+        run_for(mut g, 350)
+        assert g.s.panel is .None && g.s.focus is .Sentence
+        key(g, 'd', 1)
+        key(g, 'd', 1)
+        key(g, 'f', 1)
+        write(g, "it")
+        run_for(mut g, 200)
+        assert g.s.panel is .Find && g.s.needle == "it" && g.s.laid.marks.len() > 3
+        let first = g.s.buf.selection().lo
+        key(g, 13, 0)
+        run_for(mut g, 60)
+        assert g.s.buf.selection().lo > first && g.s.panel is .Find
+        shot(g, "8-find")
+        key(g, 27, 0)
+        run_for(mut g, 60)
+        assert g.s.panel is .None && g.s.needle.is_empty() && g.s.page_on
+        g.r.close()
+    }
+}
+
+test "swabbed text lands in a pinned Bucket, and tasks tick, clear and come back" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "notes")
+        seed(dir)?
+        let g = rig(dir, "")
+        g.s.add_to_bucket("Ask about the ferry timetable")
+        g.s.add_to_bucket("Reply to Sam:\nthe draft looks good, but the intro is long")
+        assert g.s.buf.text == SAMPLE && g.s.pins == [BUCKET]
+        key(g, '1', 1)
+        run_for(mut g, 80)
+        assert g.s.buf.text == "# Bucket\n\n- [ ] Ask about the ferry timetable\n- [ ] Reply to Sam:\n      the draft looks good, but the intro is long"
+        // A swab while the Bucket is open shows up in it.
+        g.s.add_to_bucket("Third")
+        run_for(mut g, 60)
+        assert g.s.buf.text.ends_with("\n- [ ] Third")
+        assert std.sys.Fs.read_text(g.s.path)? == g.s.buf.text
+        // Command-Return ticks the task the caret is in, even from a line under it.
+        key(g, 13, 1)
+        run_for(mut g, 60)
+        assert g.s.buf.text.contains("- [x] Reply to Sam")
+        key(g, 13, 1)
+        key(g, 0xF701, 1)
+        key(g, 13, 1)
+        run_for(mut g, 60)
+        assert g.s.buf.text.contains("- [ ] Reply to Sam") && g.s.buf.text.ends_with("\n- [x] Third")
+        // Clicking a box ticks it too.
+        let page = geo(g.s.w, g.s.h, SIZE)
+        click(g, (page.left + page.unit * 7.0).to_i64(), (TOP + page.line * 2.5).to_i64())
+        run_for(mut g, 60)
+        assert g.s.buf.text.contains("- [x] Ask about")
+        shot(g, "9-bucket")
+        g.s.run(.ClearDone)
+        run_for(mut g, 60)
+        assert g.s.buf.text == "# Bucket\n\n- [ ] Reply to Sam:\n      the draft looks good, but the intro is long\n"
+        key(g, 'z', 1)
+        run_for(mut g, 60)
+        assert g.s.buf.text.contains("Ask about") && g.s.buf.text.contains("Third")
+        // Moving it to the trash unpins it, and undo brings the note back.
+        key(g, 127, 3)
+        run_for(mut g, 60)
+        assert g.s.pins.is_empty() && g.s.buf.text == SAMPLE
+        g.s.restore()
+        run_for(mut g, 60)
+        assert g.s.buf.text.starts_with("# Bucket")
+        key(g, 't', 1)
+        run_for(mut g, 60)
+        assert g.s.path.ends_with("${chum.library.today().0}") && g.s.buf.text.ends_with("\n\n")
+        g.r.close()
+    }
+}
+
+test "a height someone picks stays put while they type, and only grows" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-height")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "notes")
+        chum.library.save(dir, std.path.join(dir, "a.md"), "# Short\n\nOne line.")?
+        let g = rig(dir, std.path.join(tmp.path(), "settings.json"))
+        let snug = g.s.h
+        assert g.s.hugs() && snug < 300.0
+        // Taller than the note: typing and deleting leave it alone.
+        g.s.choose_height(500.0)
+        run_for(mut g, 60)
+        write(g, " More\nwords\nhere")
+        run_for(mut g, 80)
+        assert g.s.h == 500.0
+        for _ in 0..12 { key(g, 127, 0) }
+        run_for(mut g, 80)
+        assert g.s.h == 500.0 && g.s.fit && !g.s.hugs()
+        // It grows once the note needs more, then comes back to the height they picked, not below it.
+        for _ in 0..16 { write(g, "\nline") }
+        run_for(mut g, 80)
+        assert g.s.h > 500.0 && g.s.h == g.s.need_h()
+        key(g, 'a', 1)
+        key(g, 127, 0)
+        run_for(mut g, 80)
+        assert g.s.h == 500.0
+        // Another note, focus mode and a relaunch all keep it.
+        key(g, 'n', 1)
+        key(g, 'd', 1)
+        run_for(mut g, 80)
+        assert g.s.h == 500.0
+        g.s.remember()
+        let again = State { dir: dir.clone(), prefs: g.s.prefs.clone() }
+        again.recall()
+        assert again.tall == 500.0 && again.fit
+        // Shorter than the note: it scrolls instead of springing back, even in focus mode.
+        for _ in 0..16 { write(g, "line\n") }
+        run_for(mut g, 60)
+        g.s.choose_height(300.0)
+        write(g, "more\nand more")
+        run_for(mut g, 80)
+        assert g.s.h == 300.0 && !g.s.fit && g.s.scroll > 0.0
+        // Pop-ups borrow the room they need and give it back.
+        key(g, 'k', 1)
+        run_for(mut g, 80)
+        assert g.s.h == LIST_H
+        key(g, 27, 0)
+        run_for(mut g, 80)
+        assert g.s.h == 300.0
+        // Taller than Chum would grow by itself is still their choice.
+        g.s.max_h = 600.0
+        g.s.choose_height(900.0)
+        write(g, "x")
+        run_for(mut g, 80)
+        assert g.s.h == 900.0
+        // Fit Window to Note goes back to following the note.
+        g.s.run(.Fit)
+        run_for(mut g, 60)
+        assert g.s.hugs() && g.s.h == g.s.need_h()
+        g.r.close()
+    }
+}
+
+priv fn wrong(g: Rig) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in g.s.typos { out.push(g.s.buf.text[t.lo..t.hi].clone()) }
+    out.sort()
+    out
+}
+
+test "misspellings are marked after a pause and can be fixed, ignored or turned off" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "notes")
+        chum.library.save(dir, std.path.join(dir, "a.md"), "# Camping\n\nWe definately need a new tent.\n\nThe wheather looks fine, and `teh` code is left alone.")?
+        let g = rig(dir, std.path.join(tmp.path(), "settings.json"))
+        assert wrong(g) == ["definately", "wheather"]
+        shot(g, "10-spelling")
+        // A right click selects the word, ready to fix.
+        let page = geo(g.s.w, g.s.h, SIZE)
+        let x = (page.left + page.unit * 12.0).to_i64()
+        let y = (TOP + page.line * 2.5).to_i64()
+        post(g, ui.engine.EV_DOWN, 1 << 16, x * 16, y * 16)
+        post(g, ui.engine.EV_UP, 1 << 16, x * 16, y * 16)
+        run_for(mut g, 60)
+        assert g.s.buf.selected() == "definately"
+        choose(mut g.s, 1, "definitely\ndefiantly")
+        assert g.s.buf.text.contains("We definitely need")
+        run_for(mut g, 450)
+        assert wrong(g) == ["wheather"]
+        key(g, 'z', 1)
+        run_for(mut g, 450)
+        assert wrong(g) == ["definately", "wheather"]
+        // Command-semicolon steps through them, and typing before a mark moves it.
+        key(g, ';', 1)
+        run_for(mut g, 60)
+        assert g.s.buf.selected() == "wheather"
+        key(g, 0xF700, 1)
+        write(g, "Hi ")
+        run_for(mut g, 20)
+        assert wrong(g) == ["definately", "wheather"]
+        key(g, ';', 1)
+        run_for(mut g, 60)
+        assert g.s.buf.selected() == "definately"
+        choose(mut g.s, MENU_IGNORE, "")
+        run_for(mut g, 100)
+        assert wrong(g) == ["wheather"]
+        choose(mut g.s, MENU_SPELLING, "")
+        run_for(mut g, 100)
+        assert g.s.typos.is_empty() && !g.s.spelling
+        let again = State { dir: dir.clone(), prefs: g.s.prefs.clone() }
+        again.recall()
+        assert !again.spelling
+        g.r.close()
+    }
+}
+
+test "the caret rests lit after a while and wakes with a key" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let s = State { dir: "unused", focused: true }
+        let cmds = ui.Cmds.new<Msg>()
+        for _ in 0..BLINKS { on(mut s, .Blink, mut cmds) }
+        assert s.caret_on && s.blinks == BLINKS
+        let sh = ui.app.Shell.new<ui.app.Main, Msg>()
+        shell(s, mut sh)
+        assert sh.wakeup() is .Idle
+        on(mut s, .Type { text: "a" }, mut cmds)
+        assert s.caret_on && s.blinks == 0
+    }
+}
+
+/// The caret is placed on the grid but letters are drawn by the font, so the two must agree.
+test "drawn letters land on the caret grid in every style" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let sh = ui.Window.open(200.0, 100.0, "grid", .Light, .Headless {})
+        defer sh.close()
+        let names: [str; 4] = ["Regular", "Bold", "Italic", "BoldItalic"]
+        let text = "wadawdaw mmm WWW iii lll fi ffl => -- 100% @me & \"quoted\" café naïve — “so” … æœ"
+        for i in 0..4u64 {
+            let face = FACE + i.to_u8()
+            assert sh.font(face, "assets/fonts/iAWriterDuoS-${names[i]}.ttf", 0)
+            let at: u64 = 0
+            while at < text.len() {
+                at = chum.grid.next(text, at).end
+                let x: [f32; 1] = [0.0]
+                assert ui.WindowHost.field_offsets(sh.host_handle(), std.bytes.of_str(text), SIZE, face.to_u64(), [at], mut x) == 1
+                let want = chum.grid.span(text, 0, at).to_f32() * SIZE * chum.grid.EM
+                assert std.f32.abs(x[0] - want) < 1.0
+            }
+        }
+    }
+}
+
+const SAMPLE: str = "# Why plain text lasts\n\nPlain text is the *quietest* format there is. It opens on every machine, it diffs cleanly, and **nobody can take it away**. A file you wrote in 1994 still opens today!\n\n## What a notes window owes you\n\n- It opens before the thought is gone.\n- It keeps the marks visible but out of the way, so a `heading` still reads like a heading and stays the few characters you typed.\n1. Then it saves — without asking.\n\n> The best tool is the one you stop noticing.\n\nSee [the font notes](https://github.com/iaolo/iA-Fonts) for how Duo gives m and w room: mmmm wwww iiii llll. Café, naïve, 日本語, 👩‍👧 all keep their place."
+
+
+/// A tiny test fixture with two differently coloured halves. The top half
+/// is red. BMP scanlines run bottom to top. No file dependencies.
+priv fn bands(width: u64, height: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let bytes = (width * height * 3).to_u32()
+    out.push_str("BM")
+    for n in [bytes + 54, 0, 54, 40, width.to_u32(), height.to_u32(), 0x00180001, 0, bytes, 0, 0, 0, 0] { out.push_u32_le(n) }
+    for y in 0..height {
+        for _ in 0..width {
+            if y < height / 2 { out.push_bytes([255, 40, 20]) } else { out.push_bytes([20, 40, 255]) }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn assert_photo_pixels(g: Rig) needs { ui.WindowHost } {
+    let c = g.s.laid.cards[0]
+    let x = g.s.w.to_u64()
+    let y = (TOP + c.top + 10.0 - g.s.scroll) * 2.0
+    let width = g.s.w.to_u64() * 2
+    let size = width * g.s.h.to_u64() * 2 * 4
+    provide { std.mem.Arena } {
+        let pixels = std.slice.new<u8>(size, 0)
+        assert ui.WindowHost.read_pixels(g.s.host, mut pixels) != 0
+        let a = ((y + c.photo * 0.5).to_u64() * width + x) * 4
+        let b = ((y + c.photo * 1.5).to_u64() * width + x) * 4
+        assert a + 2 < size && b + 2 < size
+        assert pixels[a + 2] > 200 && pixels[a] < 70
+        assert pixels[b + 2] < 70 && pixels[b] > 200
+        // Labels, and prose after the first image, must still paint onto
+        // the page rather than being clipped to an earlier image node.
+        for center in [TOP + c.top + c.height - 20.0, TOP + g.s.laid.cards[1].top + 23.0,
+            TOP + g.s.laid.cards[1].top + FILE_H + 13.0] {
+            let ink: u64 = 0
+            let mid = ((center - g.s.scroll) * 2.0).to_u64()
+            for py in mid - 11..mid + 12 {
+                for px in 160..420 {
+                    let i = (py * width + px) * 4
+                    if pixels[i] < 145 && pixels[i + 1] < 145 && pixels[i + 2] < 145 { ink += 1 }
+                }
+            }
+            assert ink > 80
+        }
+    }
+}
+
+test "image attachment renders real pixels, survives a restart and stays aligned with tasks" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-pictures")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let dir = "$root/Notes"
+        let src = "$root/Red and blue.bmp"
+        let sheet = "$root/Ferry timetable.txt"
+        std.sys.Fs.write(src, bands(320, 160))?
+        std.sys.write_text(sheet, "Pier 3 at 7am")?
+        let photo = chum.media.store(dir, src)
+        let doc = chum.media.store(dir, sheet)
+        assert photo is .Some(p) && p.image
+        assert doc is .Some(d) && !d.image
+        if photo is .Some(img) && doc is .Some(file) {
+            std.sys.Fs.remove(src)?
+            let both = "${img.markdown()}\n${file.markdown()}"
+            let path = "$dir/Day.md"
+            chum.library.save(dir, path, "# Day trip\n\n- [ ] Pack the camera")?
+            let g = rig(dir, "")
+            g.s.buf.place(11, false)
+            g.s.insert_files(both, 0, .None)
+            run_for(mut g, 700)
+            let saved = "# Day trip\n$both\n- [ ] Pack the camera"
+            assert g.s.buf.text == saved && std.sys.Fs.read_text(path)? == saved
+            assert g.s.laid.cards.len() == 2 && g.s.laid.cards[0].photo == 160.0
+            let info = g.s.files.get(img.name) ?? FileInfo {}
+            assert info.present && info.w == 320 && info.h == 160 && info.texture != 0
+            shot(g, "11-pixels")
+            assert_photo_pixels(g)
+            let page = geo(g.s.w, g.s.h, SIZE)
+            for i in 0..g.s.laid.page.rows.len() {
+                let top = row_y(g.s.laid.cards, page.line, i)
+                let next = row_y(g.s.laid.cards, page.line, i + 1)
+                assert row_for(g.s.laid.cards, page.line, top) == i
+                assert row_for(g.s.laid.cards, page.line, next - 0.1) == i
+                assert row_for(g.s.laid.cards, page.line, next) == i + 1
+            }
+            let check_y = TOP + row_y(g.s.laid.cards, page.line, 3) + page.line / 2.0
+            click(g, (page.left + page.unit * 7.0).to_i64(), check_y.to_i64())
+            run_for(mut g, 70)
+            assert g.s.buf.text.ends_with("- [x] Pack the camera")
+            key(g, 'z', 1)
+            key(g, 'z', 1)
+            run_for(mut g, 90)
+            assert g.s.laid.cards.is_empty() && g.s.files.len() == 0
+            key(g, 'z', 3)
+            run_for(mut g, 500)
+            assert g.s.buf.text == saved
+            assert_photo_pixels(g)
+            click(g, 88, 130)
+            run_for(mut g, 70)
+            assert g.s.selected_card() == .Some(0) && g.s.buf.selected() == img.markdown()
+            key(g, 127, 0)
+            run_for(mut g, 70)
+            assert g.s.laid.cards.len() == 1 && g.s.buf.text.contains("Ferry timetable")
+            assert std.sys.Fs.exists("$dir/Attachments/${img.name}")?
+            key(g, 'z', 1)
+            key(g, 's', 1)
+            run_for(mut g, 130)
+            assert g.s.buf.text == saved
+            g.r.close()
+            let again = rig(dir, "")
+            assert again.s.buf.text == saved && again.s.laid.cards.len() == 2
+            assert_photo_pixels(again)
+            key(again, 'f', 1)
+            write(again, "timetable")
+            run_for(mut again, 150)
+            assert again.s.selected_card() == .Some(1)
+            key(again, 27, 0)
+            key(again, 127, 3)
+            run_for(mut again, 80)
+            assert again.s.laid.cards.is_empty()
+            again.s.restore()
+            run_for(mut again, 450)
+            assert again.s.buf.text == saved && again.s.laid.cards.len() == 2
+            assert_photo_pixels(again)
+            again.r.close()
+        }
+    }
+}
+
+test "attachment failures, drop positioning, picker cancellation and headless clipboard isolation" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-missing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir/Attachments")?
+        std.sys.write_text("$dir/Attachments/bad.jpg", "invalid")?
+        let bad = "![Old photo](Attachments/bad.jpg)"
+        let lost = "[Itinerary](Attachments/missing.pdf)"
+        chum.library.save(dir, "$dir/a.md", "Left right\n$lost\n$bad")?
+        let g = rig(dir, "")
+        assert g.s.laid.cards.len() == 2
+        assert !(g.s.files.get("missing.pdf") ?? FileInfo {}).present
+        let invalid = g.s.files.get("bad.jpg") ?? FileInfo {}
+        assert invalid.present && invalid.texture == 0 && invalid.decoded
+        assert g.s.laid.cards[1].photo == 0.0
+        shot(g, "12-missing")
+        g.s.buf.select(chum.edit.Span { lo: 0, hi: 4 })
+        g.s.insert_files("", 1, .None)
+        key(g, 'v', 1)
+        key(g, 'a', 3)
+        run_for(mut g, 70)
+        assert g.s.buf.selected() == "Left"
+        assert g.s.notice is .Some(n) && n.text.contains("Couldn’t attach")
+        let page = geo(g.s.w, g.s.h, SIZE)
+        g.s.insert_files("[File](Attachments/file.txt)", 0, .Some((page.left + 8.0 * page.unit, TOP + 8.0)))
+        run_for(mut g, 100)
+        assert g.s.buf.text.starts_with("Left\n[File](Attachments/file.txt)\n right\n")
+        key(g, 'z', 1)
+        run_for(mut g, 80)
+        assert g.s.buf.text == "Left right\n$lost\n$bad"
+        assert g.s.typos.is_empty()
+        g.r.close()
+    }
+}
+
+test "attachment preview fits a narrow or dark window, zoom, popups, and a long name" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-view")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let dir = "$root/notes"
+        let src = std.sys.Env.var("CHUM_TEST_PHOTO") ?? "$root/Sonoma.bmp"
+        if std.sys.Env.var("CHUM_TEST_PHOTO") is .None { std.sys.Fs.write(src, bands(640, 360))? }
+        let sheet = "$root/Weekend itinerary [final].txt"
+        std.sys.write_text(sheet, "Friday\nMeet at the trailhead at seven. Picnic at noon.")?
+        let image = chum.media.store(dir, src)
+        let doc = chum.media.store(dir, sheet)
+        assert image is .Some(p) && p.image
+        assert doc is .Some(d) && !d.image
+        if image is .Some(pic) && doc is .Some(file) {
+            let text = "# Weekend in Sonoma\n\nMeet at the trailhead at **seven**.\n${pic.markdown()}\n${file.markdown()}\n- [ ] Pack the picnic\n- [x] Download the map"
+            chum.library.save(dir, "$dir/day.md", text)?
+            let g = rig(dir, "")
+            wait_for_image(mut g, pic.name)
+            run_for(mut g, 250)
+            let meta = g.s.files.get(pic.name) ?? FileInfo {}
+            assert meta.w > 0 && meta.h > 0 && meta.w <= 1280 && meta.h <= 1280
+            assert g.s.laid.cards.len() == 2 && g.s.laid.cards[0].w <= column(g.s.metrics())
+            assert g.s.typos.is_empty()
+            shot(g, "13-trip")
+            g.s.light = false
+            run_for(mut g, 160)
+            shot(g, "14-dark")
+            key(g, 'k', 1)
+            write(g, "attach")
+            run_for(mut g, 240)
+            assert g.s.panel is .Actions && actions(g.s)[0].cmd is .Attach
+            shot(g, "15-actions")
+            key(g, 27, 0)
+            run_for(mut g, 140)
+            g.s.light = true
+            ui.WindowHost.set_logical_size(g.s.host, 340, g.s.h.to_u32())
+            post(g, ui.engine.EV_RESIZE, 0, 340 * 16, (g.s.h * 16.0).to_i64())
+            run_for(mut g, 240)
+            assert g.s.w == 340.0 && g.s.laid.cards[0].w <= 284.0
+            shot(g, "16-narrow")
+            key(g, '=', 1)
+            key(g, '=', 1)
+            run_for(mut g, 270)
+            assert g.s.size > SIZE && g.s.laid.cards[0].w <= column(g.s.metrics())
+            let point = TOP + g.s.laid.cards[1].top + FILE_H / 2.0 - g.s.scroll
+            click(g, 125, point.to_i64())
+            run_for(mut g, 120)
+            assert g.s.selected_card() == .Some(1)
+            assert actions(g.s).len() >= 40
+            shot(g, "17-selected")
+            key(g, 'n', 1)
+            run_for(mut g, 100)
+            assert g.s.files.len() == 0
+            key(g, '[', 1)
+            wait_for_image(mut g, pic.name)
+            run_for(mut g, 220)
+            assert g.s.buf.text == text && (g.s.files.get(pic.name) ?? FileInfo {}).texture > 0
+            g.r.close()
+        }
+    }
+}
+
+priv fn resident(s: State) -> u64 {
+    let n: u64 = 0
+    for key in s.files.keys_view() { if (s.files.get(key) ?? FileInfo {}).texture != 0 { n += 1 } }
+    n
+}
+
+test "scroll through 300 images, evict textures and restore a partially visible photo" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-photo-scroll")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let prefs = "$dir/prefs.json"
+        chum.settings.write(prefs, chum.settings.Settings { layout: chum.settings.LAYOUT, width: 480, height: 350, text_size: 16, focus: 0, fit: false, spelling: false })?
+        std.sys.Fs.make_dir_all("$dir/Attachments")?
+        let data = bands(200, 160)
+        let text: str = ""
+        for i in 0..300u64 {
+            std.sys.Fs.write("$dir/Attachments/P-$i.bmp", data)?
+            text.push("![Photo $i](Attachments/P-$i.bmp)\n")
+        }
+        text.push("End of roll")
+        chum.library.save(dir, "$dir/Album.md", text)?
+        let g = rig(dir, prefs)
+        run_for(mut g, 150)
+        assert g.s.laid.cards.len() == 300 && g.s.h == 350.0
+        assert g.s.laid.words == 3 && resident(g.s) >= 2 && resident(g.s) <= 6
+        let at = g.s.files.get("P-0.bmp") ?? FileInfo {}
+        assert at.texture > 0
+        post(g, ui.engine.EV_MOVE, 0, 120 * 16, 100 * 16)
+        post(g, ui.engine.EV_SCROLL, 0, 0, -120 * 16)
+        run_for(mut g, 150)
+        assert g.s.scroll == 120.0
+        shot(g, "18-cropped")
+        // The blue half should be visible just below the titlebar, with
+        // the red upper half already scrolled behind it.
+        provide { std.mem.Arena } {
+            let pixels = std.slice.new<u8>(960 * 700 * 4, 0)
+            assert ui.WindowHost.read_pixels(g.s.host, mut pixels) != 0
+            let i = (140 * 960 + 480) * 4
+            assert pixels[i] > 200 && pixels[i + 2] < 70
+        }
+        key(g, 0xF701, 1)
+        run_for(mut g, 500)
+        assert g.s.scroll > 40000.0 && resident(g.s) <= 7 && resident(g.s) > 0
+        assert (g.s.files.get("P-0.bmp") ?? FileInfo {}).texture == 0
+        assert (g.s.files.get("P-299.bmp") ?? FileInfo {}).texture != 0
+        shot(g, "19-bottom")
+        let last = (g.s.files.get("P-299.bmp") ?? FileInfo {}).texture
+        write(g, " today")
+        run_for(mut g, 150)
+        assert g.s.buf.text.ends_with("End of roll today")
+        assert (g.s.files.get("P-299.bmp") ?? FileInfo {}).texture == last
+        key(g, 0xF700, 1)
+        run_for(mut g, 550)
+        assert g.s.scroll == 0.0 && (g.s.files.get("P-0.bmp") ?? FileInfo {}).texture > 0
+        assert (g.s.files.get("P-299.bmp") ?? FileInfo {}).texture == 0
+        key(g, 'n', 1)
+        run_for(mut g, 130)
+        assert resident(g.s) == 0 && g.s.files.len() == 0
+        g.r.close()
+    }
+}
+
+test "a filename is a single search stop and the path never adds words" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let s = State { dir: "unused", spelling: false }
+        let file = "[Map.pdf](Attachments/Map.pdf)"
+        s.buf = chum.edit.Buffer.new("Map\n$file\nThis is the map")
+        s.needle = "map"
+        s.lay()
+        assert s.laid.words == 5 && s.laid.marks.len() == 3
+        s.run(.FindNext)
+        assert s.buf.selected() == "Map"
+        s.run(.FindNext)
+        assert s.buf.selected() == file && s.selected_card() == .Some(0)
+        s.run(.FindNext)
+        assert s.buf.selected() == "map"
+        s.run(.FindPrev)
+        assert s.buf.selected() == file
+        assert command(.Char { ch: 'a' }, ui.Mods { cmd: true, shift: true }) == .Some(.Attach)
+        assert command(.Char { ch: 'a' }, ui.Mods { cmd: true }) == .Some(.SelectAll)
+    }
+}
+
+
+test "large photo stays outside the typing and save paths" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-big")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let dir = "$root/notes"
+        let src = std.sys.Env.var("CHUM_TEST_PHOTO") ?? "$root/large.bmp"
+        if std.sys.Env.var("CHUM_TEST_PHOTO") is .None { std.sys.Fs.write(src, bands(2000, 1000))? }
+        let g = rig(dir, "")
+        let start = std.time.Timer.start()
+        let imported = chum.media.store(dir, src)
+        let copy_ms = start.elapsed_ms()
+        assert imported is .Some(p) && p.image
+        if imported is .Some(pic) {
+            g.s.insert_files(pic.markdown(), 0, .None)
+            let first = std.time.Timer.start()
+            assert g.s.sync_files()
+            let request_ms = first.elapsed_ms()
+            wait_for_image(mut g, pic.name)
+            let ready = g.s.files.get(pic.name) ?? FileInfo {}
+            assert ready.texture > 0 && ready.w <= 1280 && ready.h <= 1280
+            let edits = std.time.Timer.start()
+            let sink = ui.Cmds.new<Msg>()
+            for _ in 0..100 {
+                on(mut g.s, .Type { text: "e" }, mut sink)
+                assert !g.s.sync_files()
+            }
+            let edit_us = edits.elapsed_ns() / 100_000
+            assert (g.s.files.get(pic.name) ?? FileInfo {}).texture == ready.texture
+            g.s.save()
+            assert std.sys.Fs.read_text(g.s.path)? == g.s.buf.text
+            assert std.sys.Fs.read(src)? == std.sys.Fs.read("$dir/Attachments/${pic.name}")?
+            std.sys.Stdio.eprintln("import $copy_ms ms, first thumbnail request $request_ms ms, edit + cache check $edit_us us/key")
+        }
+        g.r.close()
+    }
+}
+
+test "leaving during a decode cancels its ticket and later results cannot change the next note" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-switch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let dir = "$root/notes"
+        let big = std.sys.Env.var("CHUM_TEST_PHOTO") ?? "$root/First.bmp"
+        if std.sys.Env.var("CHUM_TEST_PHOTO") is .None { std.sys.Fs.write(big, bands(1600, 1200))? }
+        let other = "$root/Second.bmp"
+        std.sys.Fs.write(other, bands(104, 220))?
+        let first = chum.media.store(dir, big)
+        let second = chum.media.store(dir, other)
+        assert first.is_some() && second.is_some()
+        if first is .Some(a) && second is .Some(b) {
+            let g = rig(dir, "")
+            g.s.insert_files(a.markdown(), 0, .None)
+            assert g.s.sync_files()
+            let old = g.s.files.get(a.name) ?? FileInfo {}
+            assert old.ticket != 0 && old.texture == 0
+            g.s.run(.New)
+            g.s.insert_files(b.markdown(), 0, .None)
+            assert g.s.sync_files()
+            assert !g.s.files.contains(a.name)
+            let result: [u64; 3] = [0; 3]
+            assert chum.Mac.take_thumbnail(g.s.host, old.ticket, mut result) == 1 && result[2] == 0
+            wait_for_image(mut g, b.name)
+            let ready = g.s.files.get(b.name) ?? FileInfo {}
+            assert ready.texture != 0 && ready.w == 104 && ready.h == 220
+            assert g.s.buf.text == "${b.markdown()}\n" && g.s.files.len() == 1
+            g.s.run(.Back)
+            wait_for_image(mut g, a.name)
+            assert g.s.laid.cards.len() == 1 && (g.s.files.get(a.name) ?? FileInfo {}).texture != 0
+            assert !g.s.files.contains(b.name)
+            g.r.close()
+        }
+    }
+}
+
+priv fn wait_for_image(mut g: Rig, name: str) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, chum.Mac } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < 4000 {
+        run_for(mut g, 20)
+        if (g.s.files.get(name) ?? FileInfo {}).decoded { return }
+    }
+    assert false
+}
+
+test "a file moved or replaced outside Chum is refreshed on focus" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-refresh")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let doc = "$dir/Attachments/pic.bmp"
+        std.sys.Fs.make_dir_all("$dir/Attachments")?
+        std.sys.Fs.write(doc, bands(120, 100))?
+        chum.library.save(dir, "$dir/photo.md", "![Picture](Attachments/pic.bmp)\n")?
+        let g = rig(dir, "")
+        wait_for_image(mut g, "pic.bmp")
+        let warm = g.s.files.get("pic.bmp") ?? FileInfo {}
+        assert warm.texture > 0
+        // A focus change alone must not trigger a decode or a placeholder.
+        g.s.reset_files = true
+        let _ = g.s.sync_files()
+        let same = g.s.files.get("pic.bmp") ?? FileInfo {}
+        assert same.texture == warm.texture && same.ticket == 0 && same.decoded
+        post(g, ui.engine.EV_BLUR, 0, 0, 0)
+        run_for(mut g, 50)
+        std.sys.Fs.remove(doc)?
+        post(g, ui.engine.EV_FOCUS, 0, 0, 0)
+        run_for(mut g, 100)
+        let gone = g.s.files.get("pic.bmp") ?? FileInfo {}
+        assert gone.checked && !gone.present && gone.texture == 0
+        post(g, ui.engine.EV_BLUR, 0, 0, 0)
+        run_for(mut g, 50)
+        std.sys.Fs.write(doc, bands(160, 120))?
+        post(g, ui.engine.EV_FOCUS, 0, 0, 0)
+        wait_for_image(mut g, "pic.bmp")
+        let restored = g.s.files.get("pic.bmp") ?? FileInfo {}
+        assert restored.texture > 0 && restored.h == 120
+        assert g.s.buf.text == "![Picture](Attachments/pic.bmp)\n"
+        g.r.close()
+    }
+}

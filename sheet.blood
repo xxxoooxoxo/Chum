@@ -1,0 +1,773 @@
+/// Typesets a note the way it reads. Every letter keeps its place in the Markdown, so the rendered
+/// page can hold a caret, a selection and a click just as the source does.
+namespace chum.sheet
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Blank
+    Text
+    Heading { level: u64 }
+    Quote
+    Code
+    /// The ``` lines around code.
+    Fence
+    Rule
+    File
+    /// A row of a table, and the dashes under its first row.
+    Cells
+    Dashes
+}
+
+/// What hangs beside a list item.
+@derive(Copy, Eq, Show)
+pub enum Bullet { None, Dot, Number { n: u64 }, Box { done: bool } }
+
+/// What one source line is, before anything is measured.
+@derive(Copy, Eq, Show)
+pub struct Plan {
+    pub start: u64
+    pub end: u64
+    pub kind: Kind
+    /// How many bytes at the start only shape the line, and so aren't shown.
+    pub lead: u64 = 0
+    /// How many lists it's inside.
+    pub depth: u64 = 0
+    pub bullet: Bullet = .None
+    /// Whether it's the first line of a code block or a table.
+    pub opens: bool = false
+    /// Whether to show its Markdown, because the caret is in a block that can't be edited as it looks.
+    pub raw: bool = false
+    /// Whether the caret is on it.
+    pub warm: bool = false
+}
+
+priv const BOLD: u8 = 1
+priv const ITALIC: u8 = 2
+pub const CODE: u8 = 4
+pub const STRIKE: u8 = 8
+pub const LIT: u8 = 16
+pub const LINK: u8 = 32
+pub const QUIET: u8 = 64
+priv const HIDDEN: u8 = 128
+
+/// A stretch of a line set in one style. Offsets are from the line's start.
+@derive(Copy, Eq, Show)
+pub struct Run {
+    pub lo: u64
+    pub hi: u64
+    pub face: u8
+    pub size: f32
+    pub bits: u8
+    /// How far the baseline sits below the middle of a row.
+    pub rise: f32
+    /// An emoji, which is drawn as a picture.
+    pub emoji: bool = false
+}
+
+/// A measured line. `xs[i]` is how far byte `i` is from the start of its words.
+pub struct Line {
+    pub plan: Plan
+    pub size: f32
+    pub rise: f32 = 0.0
+    pub runs: Vec<Run> = []
+    pub xs: Vec<f32> = []
+    pub cells: Vec<chum.edit.Span> = []
+}
+
+pub struct Sheet {
+    pub text: str = ""
+    pub theme: chum.theme.Theme = .Sans
+    pub size: f32 = 0.0
+    pub host: u64 = 0
+    pub lines: Vec<Line> = []
+}
+
+// What each line is
+
+priv fn within(caret: Option<u64>, lo: u64, hi: u64) -> bool { caret is .Some(at) && at >= lo && at <= hi }
+
+/// How many bytes of space open `line`, and how many columns they take.
+priv fn indent(line: str) -> (u64, u64) {
+    let i: u64 = 0
+    let cols: u64 = 0
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        cols += if line.byte(i) == '\t' { 4 } else { 1 }
+        i += 1
+    }
+    (i, cols)
+}
+
+/// Where the words of each cell are in a table row.
+pub fn cells(line: str) -> Vec<chum.edit.Span> {
+    let out: Vec<chum.edit.Span> = []
+    let n = line.len()
+    let (from, _) = indent(line)
+    if from < n && line.byte(from) == '|' { from += 1 }
+    let i = from
+    while i <= n {
+        if i < n && line.byte(i) == '\\' { i += 2; continue }
+        if i < n && line.byte(i) != '|' { i += 1; continue }
+        let lo = from
+        let hi = i
+        while lo < hi && line.byte(lo) == ' ' { lo += 1 }
+        while hi > lo && line.byte(hi - 1) == ' ' { hi -= 1 }
+        // Nothing follows the bar that closes the row.
+        if i == n && lo == hi { break }
+        if lo == hi { lo = std.num.min(from + 1, i); hi = lo }
+        out.push(chum.edit.Span { lo, hi })
+        i += 1
+        from = i
+    }
+    out
+}
+
+/// Whether `line` is the row of dashes that makes the row above it a table's header.
+priv fn is_dashes(line: str) -> bool {
+    if !line.contains("|") { return false }
+    let all = cells(line)
+    for c in all {
+        let mark: view str = line[c.lo..c.hi]
+        let dashes: u64 = 0
+        for i in 0..mark.len() {
+            let b = mark.byte(i)
+            if b == '-' { dashes += 1 } else if b != ':' || (i > 0 && i + 1 < mark.len()) { return false }
+        }
+        if dashes == 0 { return false }
+    }
+    !all.is_empty()
+}
+
+/// A list that's still open: the column its markers are in, and the number its next item gets.
+@derive(Copy)
+priv struct Level {
+    col: u64
+    next: Option<u64> = .None
+}
+
+/// Works out what every line is. `caret` is where typing goes, if that's on this page.
+pub fn plan(text: str, paras: [chum.flow.Para], caret: Option<u64>) -> Vec<Plan> {
+    let n = paras.len()
+    let out: Vec<Plan> = Vec.with_capacity(n)
+    let levels: Vec<Level> = []
+    let i: u64 = 0
+    while i < n {
+        let p = paras[i]
+        let line: view str = text[p.start..p.end]
+        let base = Plan { start: p.start, end: p.end, kind: .Text, warm: within(caret, p.start, p.end) }
+        if p.block is .Code {
+            let last = i
+            while last + 1 < n && paras[last + 1].block is .Code && (last == i || paras[last].mark == 0) { last += 1 }
+            let raw = within(caret, p.start, paras[last].end)
+            for k in i..last + 1 {
+                let q = paras[k]
+                out.push(Plan {
+                    start: q.start, end: q.end, kind: if q.mark > 0 { .Fence } else { .Code }
+                    opens: k == i, raw, warm: within(caret, q.start, q.end)
+                })
+            }
+            levels.clear()
+            i = last + 1
+            continue
+        }
+        if p.block is .Body && line.contains("|") && i + 1 < n && paras[i + 1].block is .Body {
+            let under: view str = text[paras[i + 1].start..paras[i + 1].end]
+            if is_dashes(under) && cells(under).len() == cells(line).len() {
+                let last = i + 1
+                while last + 1 < n && paras[last + 1].block is .Body && text[paras[last + 1].start..paras[last + 1].end].contains("|") { last += 1 }
+                let raw = within(caret, p.start, paras[last].end)
+                for k in i..last + 1 {
+                    let q = paras[k]
+                    out.push(Plan {
+                        start: q.start, end: q.end, kind: if k == i + 1 { .Dashes } else { .Cells }
+                        opens: k == i, raw, warm: within(caret, q.start, q.end)
+                    })
+                }
+                levels.clear()
+                i = last + 1
+                continue
+            }
+        }
+        i += 1
+        if p.block is .Item {
+            let (space, col) = indent(line)
+            while !levels.is_empty() && levels[levels.len() - 1].col > col { levels.truncate(levels.len() - 1) }
+            if levels.is_empty() || col >= levels[levels.len() - 1].col + 2 { levels.push(Level { col }) }
+            let top = levels.len() - 1
+            let stop = space
+            while line.byte(stop) >= '0' && line.byte(stop) <= '9' { stop += 1 }
+            let typed: Option<u64> = if stop > space { (try std.num.parse_u64(line[space..stop])).ok() } else { .None }
+            let number: Option<u64> = if typed is .None { .None } else { .Some(levels[top].next ?? (typed ?? 1)) }
+            levels[top].next = if number is .Some(k) { .Some(k + 1) } else { .None }
+            let bullet: Bullet = if chum.flow.box_at(text, p) is .Some(b) { .Box { done: text.byte(b) != ' ' } }
+                else if number is .Some(k) { .Number { n: k } } else { .Dot }
+            out.push(Plan { lead: p.mark, depth: levels.len(), bullet, ..base })
+            continue
+        }
+        if p.block is .Body {
+            let (space, col) = indent(line)
+            if space == line.len() { out.push(Plan { kind: .Blank, ..base }); continue }
+            if !levels.is_empty() && col >= 2 {
+                // An indented line carries on the item above it.
+                while levels.len() > 1 && levels[levels.len() - 1].col + 2 > col { levels.truncate(levels.len() - 1) }
+                out.push(Plan { lead: space, depth: levels.len(), ..base })
+                continue
+            }
+        }
+        levels.clear()
+        out.push(match p.block {
+            .Heading => Plan { kind: .Heading { level: p.mark - 1 }, lead: p.mark, ..base }
+            .Quote => Plan { kind: .Quote, lead: p.mark, ..base }
+            .Rule => Plan { kind: .Rule, raw: base.warm, ..base }
+            .Attachment => Plan { kind: .File, ..base }
+            .Body | .Item | .Code => base
+        })
+    }
+    out
+}
+
+// Measuring
+
+/// Fills in `xs` for `text[from..to]`, which starts at `xs[at]`, and returns where it ends.
+priv fn measure(host: u64, text: str, from: u64, to: u64, face: u8, size: f32, mut xs: Vec<f32>, at: u64) -> f32 needs { ui.WindowHost } {
+    let x = xs[at]
+    let lo = from
+    while lo < to {
+        // Long lines are measured a few words at a time.
+        let stops: [u64; 240] = [0; 240]
+        let got: [f32; 240] = [0.0; 240]
+        let n: u64 = 0
+        let hi = lo
+        let brk = lo
+        let brk_n: u64 = 0
+        while hi < to && n < 240 {
+            hi = std.num.min(chum.grid.next(text, hi).end, to)
+            stops[n] = hi - lo
+            n += 1
+            if text.byte(hi - 1) == ' ' { brk = hi; brk_n = n }
+        }
+        if hi < to && brk > lo { hi = brk; n = brk_n }
+        let part: view str = text[lo..hi]
+        let good = host != 0 && ui.WindowHost.field_offsets(host, part, size, face.to_u64(), stops[0..n], mut got) == n
+        let prev: f32 = 0.0
+        for i in 0..n { if got[i] < prev - 0.01 { good = false }; prev = got[i] }
+        if !good {
+            // Right-to-left words, or no window to ask yet: share the width out evenly.
+            let wide = if host != 0 { ui.WindowHost.measure_text(host, part, size, face.to_u64(), "") } else { n.to_f32() * size * 0.55 }
+            for i in 0..n { got[i] = wide * (i + 1).to_f32() / n.to_f32() }
+        }
+        let b: u64 = 0
+        let here = x
+        for i in 0..n {
+            while b + 1 < stops[i] { b += 1; xs[at + (lo - from) + b] = here }
+            b = stops[i]
+            here = x + got[i]
+            xs[at + (lo - from) + b] = here
+        }
+        x = here
+        lo = hi
+    }
+    x
+}
+
+/// How far a face's baseline sits below the middle of its line.
+priv fn rise(host: u64, face: u8, size: f32) -> f32 needs { ui.WindowHost } {
+    let m: [f32; 4] = [0.0; 4]
+    if host != 0 && ui.WindowHost.font_metrics(host, size, face.to_u64(), mut m) == 4 { (m[0] - m[1]) / 2.0 } else { size * 0.375 }
+}
+
+/// Styles and measures one line.
+priv fn shape(s: Sheet, look: chum.theme.Look, p: Plan, caret: Option<u64>) -> Line needs { ui.WindowHost } {
+    let n = p.end - p.start
+    let line = Line { plan: p, size: s.size, xs: Vec.filled(n + 1, 0.0) }
+    let base: u8 = match p.kind {
+        .Heading { level } => { line.size = s.size * look.head[level - 1]; BOLD }
+        .Quote => if look.quote_italic { ITALIC } else { 0 }
+        .Code => CODE
+        .Fence | .Rule | .Dashes => CODE | QUIET
+        .Cells => { line.size = if p.raw { s.size } else { s.size * look.table_size }; if p.raw { CODE } else if p.opens { BOLD } else { 0 } }
+        .Text => if p.bullet is .Box { done: true } { QUIET } else { 0 }
+        .Blank | .File => 0
+    }
+    line.rise = rise(s.host, if (base & CODE) != 0 { s.theme.code(false, false) } else { s.theme.face((base & BOLD) != 0, (base & ITALIC) != 0) }, line.size)
+    if p.kind is .Blank | .File || (p.kind is .Fence | .Rule | .Dashes && !p.raw) { return line }
+
+    let bits: Vec<u8> = Vec.filled(n, base)
+    for i in 0..p.lead { bits[i] = HIDDEN }
+    let words: Vec<chum.edit.Span> = []
+    if p.kind is .Cells && !p.raw {
+        line.cells = cells(s.text[p.start..p.end])
+        let at: u64 = 0
+        for c in line.cells {
+            for i in at..c.lo { bits[i] = HIDDEN }
+            at = c.hi
+            words.push(c)
+        }
+        for i in at..n { bits[i] = HIDDEN }
+    } else if (base & CODE) == 0 {
+        words.push(chum.edit.Span { lo: p.lead, hi: n })
+    }
+    for w in words {
+        for m in chum.md.marks(s.text, p.start + w.lo, p.start + w.hi) {
+            // Marks come back while the caret touches what they shape, so they can be edited.
+            // Hidden code marks leave their room behind, for the edges of the code's background.
+            let edge: u8 = if within(caret, m.lo, m.hi) { QUIET } else if m.style is .Code { HIDDEN | CODE } else { HIDDEN }
+            for i in m.lo..m.from { bits[i - p.start] = bits[i - p.start] | edge }
+            for i in m.to..m.hi { bits[i - p.start] = bits[i - p.start] | edge }
+            let flag: u8 = match m.style {
+                .Bold => BOLD
+                // Emphasis inside italics has to stand out some other way.
+                .Italic => if (base & ITALIC) != 0 { BOLD } else { ITALIC }
+                .Strike => STRIKE
+                .Code => CODE
+                .Lit => LIT
+                .Link | .Image => LINK
+                .Escape => 0
+            }
+            for i in m.from..m.to { bits[i - p.start] = bits[i - p.start] | flag }
+        }
+    }
+
+    let at: u64 = 0
+    while at < n {
+        let b = bits[at]
+        if (b & HIDDEN) != 0 {
+            line.xs[at + 1] = line.xs[at] + (if (b & CODE) != 0 { line.size * look.chip } else { 0.0 })
+            at += 1
+            continue
+        }
+        let code = (b & CODE) != 0
+        let bold = (b & BOLD) != 0
+        let italic = (b & ITALIC) != 0
+        let face = if code { s.theme.code(bold, italic) } else { s.theme.face(bold, italic) }
+        let size = if code { line.size * look.code_size } else { line.size }
+        let first = chum.grid.next(s.text, p.start + at)
+        let end = std.num.min(first.end - p.start, n)
+        let tab = s.text.byte(p.start + at) == '\t'
+        let emoji = first.solo && chum.grid.is_emoji(s.text[p.start + at..p.start + end])
+        if tab {
+            for i in at + 1..end { line.xs[i] = line.xs[at] }
+            line.xs[end] = line.xs[at] + size * 2.4
+            at = end
+            continue
+        }
+        while !emoji && end < n && bits[end] == b {
+            let g = chum.grid.next(s.text, p.start + end)
+            if s.text.byte(p.start + end) == '\t' || (g.solo && chum.grid.is_emoji(s.text[p.start + end..g.end])) { break }
+            end = std.num.min(g.end - p.start, n)
+        }
+        let _ = measure(s.host, s.text, p.start + at, p.start + end, face, size, mut line.xs, at)
+        line.runs.push(Run { lo: at, hi: end, face, size, bits: b, rise: rise(s.host, face, size), emoji })
+        at = end
+    }
+    line
+}
+
+/// Whether a line that's already measured still stands for `p` in the new text.
+priv fn keeps(old: Sheet, line: Line, text: str, p: Plan) -> bool {
+    let q = line.plan
+    if p.warm || q.warm || p.kind != q.kind || p.lead != q.lead || p.depth != q.depth || p.bullet != q.bullet { return false }
+    if p.raw != q.raw || p.opens != q.opens || p.end - p.start != q.end - q.start { return false }
+    old.text[q.start..q.end] == text[p.start..p.end]
+}
+
+/// Brings the page up to date with `text`, measuring only the lines that changed.
+pub fn Sheet.set(mut s: Sheet, text: str, paras: [chum.flow.Para], caret: Option<u64>, theme: chum.theme.Theme, size: f32, host: u64) needs { ui.WindowHost } {
+    if s.theme != theme || s.size != size || s.host != host { s.lines = [] }
+    let plans = plan(text, paras, caret)
+    let old = s.lines.len()
+    let new = plans.len()
+    let least = std.num.min(old, new)
+    let head: u64 = 0
+    while head < least && keeps(s, s.lines[head], text, plans[head]) { head += 1 }
+    let tail: u64 = 0
+    while tail < least - head && keeps(s, s.lines[old - 1 - tail], text, plans[new - 1 - tail]) { tail += 1 }
+    s.text = text.clone()
+    s.theme = theme
+    s.size = size
+    s.host = host
+    let look = theme.look()
+    let lines: Vec<Line> = Vec.with_capacity(new)
+    let i: u64 = 0
+    for l in move std.mem.take(mut s.lines) {
+        if i == head { for k in head..new - tail { lines.push(shape(s, look, plans[k], caret)) } }
+        if i < head || i >= old - tail { lines.push(move l) }
+        i += 1
+    }
+    if head == old { for k in head..new - tail { lines.push(shape(s, look, plans[k], caret)) } }
+    for k in 0..new { lines[k].plan = plans[k] }
+    s.lines = move lines
+}
+
+/// The line that holds byte `at`.
+pub fn Sheet.line_at(s: Sheet, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = s.lines.len()
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if s.lines[mid].plan.start <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The first place in line `i` the caret can go: after whatever only shapes it.
+pub fn Sheet.words_at(s: Sheet, i: u64) -> u64 { s.lines[i].plan.start + s.lines[i].plan.lead }
+
+// Laying out
+
+/// One visible row, or one row of a table cell. `x` is where byte `lo` starts.
+@derive(Copy, Eq, Show)
+pub struct Row {
+    pub line: u64
+    pub lo: u64
+    pub hi: u64
+    pub x: f32
+    pub y: f32
+    pub h: f32
+    /// Whether its line or cell ends here, rather than wrapping.
+    pub last: bool
+}
+
+/// Where a line sits on the page, and its first row.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    pub top: f32
+    pub h: f32
+    pub row: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Code, Quote, Under, Table }
+
+/// Something drawn behind the words. A table also has the edges of its columns and rows.
+pub struct Box {
+    pub shape: Shape
+    pub x: f32
+    pub top: f32
+    pub w: f32
+    pub h: f32
+    pub cols: Vec<f32> = []
+    pub edges: Vec<f32> = []
+}
+
+pub struct Rows {
+    /// The width it was laid out for, where its column starts, and how wide that is.
+    pub width: f32 = 0.0
+    pub left: f32 = 0.0
+    pub col: f32 = 0.0
+    pub rows: Vec<Row> = []
+    pub places: Vec<Place> = []
+    pub boxes: Vec<Box> = []
+    pub tall: f32 = 0.0
+}
+
+/// The column in a page `width` wide: where it starts, and its width.
+pub fn column(theme: chum.theme.Theme, size: f32, width: f32) -> (f32, f32) {
+    let margin: f32 = if width < 480.0 { 24.0 } else if width < 640.0 { 48.0 } else { 72.0 }
+    let col = std.f32.floor(std.f32.max(80.0, std.f32.min(theme.look().measure * size, width - margin * 2.0)))
+    (std.f32.round(std.f32.max(0.0, (width - col) / 2.0)), col)
+}
+
+/// Whether a line may break after the character at byte `at`.
+priv fn breaks(text: str, at: u64) -> bool {
+    let b = text.byte(at)
+    if b < 0x80 { return b == ' ' || b == '\t' || b == '-' || b == '/' }
+    let c = std.text.decode_char(text, at).c
+    c == 0x2013 || c == 0x2014 || (c >= 0x2e80 && c < 0xd7b0) || (c >= 0xf900 && c < 0xfb00) || (c >= 0xff00 && c < 0xffe0) || c >= 0x1f000
+}
+
+/// Breaks bytes `lo..hi` of line `i` into rows no wider than `w`, and returns how many.
+priv fn wrap(s: Sheet, i: u64, lo: u64, hi: u64, x: f32, w: f32, y: f32, h: f32, mut rows: Vec<Row>) -> u64 {
+    let start = s.lines[i].plan.start
+    let from = lo
+    let at = lo
+    let brk = lo
+    let n: u64 = 0
+    while at < hi {
+        let next = std.num.min(chum.grid.next(s.text, start + at).end - start, hi)
+        // Spaces hang past the edge, so a row never starts with one.
+        if s.text.byte(start + at) != ' ' && s.lines[i].xs[next] - s.lines[i].xs[from] > w && at > from {
+            let cut = if brk > from { brk } else { at }
+            rows.push(Row { line: i, lo: start + from, hi: start + cut, x, y: y + n.to_f32() * h, h, last: false })
+            n += 1
+            from = cut
+            at = cut
+            brk = cut
+            continue
+        }
+        if breaks(s.text, start + at) { brk = next }
+        at = next
+    }
+    rows.push(Row { line: i, lo: start + from, hi: start + hi, x, y: y + n.to_f32() * h, h, last: true })
+    n + 1
+}
+
+priv fn slot(level: u64) -> u64 { std.num.min(level, 3) - 1 }
+
+/// The space between two neighbouring blocks, in ems. `apart` is whether blank lines separate them.
+priv fn gap(look: chum.theme.Look, a: Plan, b: Plan, apart: bool) -> f32 {
+    let ems = look.gap
+    if b.kind is .Heading { level } {
+        ems = look.above[slot(level)]
+        if a.kind is .Heading { level: over } {
+            ems = if look.ruled || (level < 3 && over < 3) { look.pair } else if level < 3 { ems } else { look.below[slot(over)] }
+        }
+    } else if a.kind is .Heading { level } {
+        ems = look.below[slot(level)]
+    } else if a.kind is .Rule || b.kind is .Rule {
+        ems = look.rule_gap
+    } else if !apart {
+        if a.depth > 0 && b.depth > 0 { ems = if b.bullet is .None { 0.0 } else { look.tight } }
+        else if a.depth == 0 && b.depth == 0 && a.kind == b.kind && a.kind is .Text | .Quote { ems = 0.0 }
+    }
+    // A rule takes up a whole line, so it can be edited without anything moving.
+    if a.kind is .Rule || b.kind is .Rule { ems -= look.line / 2.0 }
+    std.f32.max(0.0, ems)
+}
+
+/// How wide each column of a table is. Narrow ones keep their width and the rest share what's left.
+priv fn shares(want: [f32], room: f32) -> Vec<f32> {
+    let n = want.len()
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let left = n
+    let spare = room
+    let again = true
+    while again && left > 0 {
+        again = false
+        let each = spare / left.to_f32()
+        for i in 0..n {
+            if out[i] == 0.0 && want[i] <= each { out[i] = want[i]; spare -= want[i]; left -= 1; again = true; break }
+        }
+    }
+    for i in 0..n { if out[i] == 0.0 { out[i] = spare / left.to_f32() } }
+    out
+}
+
+/// Lays out the table on lines `from..to`, starting at `top`, and returns where it ends.
+priv fn table(s: Sheet, look: chum.theme.Look, from: u64, to: u64, top: f32, mut out: Rows) -> f32 {
+    let n = s.lines[from].cells.len()
+    let pad_x = std.f32.round(s.size * look.cell_x)
+    let pad_y = std.f32.round(s.size * look.cell_y)
+    let h = std.f32.round(s.lines[from].size * look.table_line)
+    let want: Vec<f32> = Vec.filled(n, 1.0)
+    for i in from..to {
+        let l = s.lines[i]
+        for c in 0..std.num.min(n, l.cells.len()) {
+            want[c] = std.f32.max(want[c], std.f32.ceil(l.xs[l.cells[c].hi] - l.xs[l.cells[c].lo]) + pad_x * 2.0 + 1.0)
+        }
+    }
+    let wide = if look.grid { shares(want, out.col) } else { Vec.filled(n, out.col / n.to_f32()) }
+    let cols: Vec<f32> = [0.0]
+    for w in wide { cols.push(cols[cols.len() - 1] + w) }
+    let marks: str = s.text[s.lines[from + 1].plan.start..s.lines[from + 1].plan.end].clone()
+    let aligns = cells(marks)
+    let edges: Vec<f32> = [top]
+    let y = top
+    for i in from..to {
+        let first = out.rows.len()
+        let start = s.lines[i].plan.start
+        if s.lines[i].plan.kind is .Dashes {
+            out.places.push(Place { top: y, h: 0.0, row: first })
+            out.rows.push(Row { line: i, lo: start, hi: s.lines[i].plan.end, x: 0.0, y, h: 0.0, last: true })
+            continue
+        }
+        let most: u64 = 1
+        for c in 0..std.num.min(n, s.lines[i].cells.len()) {
+            let cell = s.lines[i].cells[c]
+            let room = std.f32.max(8.0, wide[c] - pad_x * 2.0)
+            let at = out.rows.len()
+            most = std.num.max(most, wrap(s, i, cell.lo, cell.hi, cols[c] + pad_x, room, y + pad_y, h, mut out.rows))
+            let mark: view str = marks[aligns[c].lo..aligns[c].hi]
+            if !mark.ends_with(":") { continue }
+            for r in at..out.rows.len() {
+                let row = out.rows[r]
+                let used = s.lines[i].xs[row.hi - start] - s.lines[i].xs[row.lo - start]
+                out.rows[r].x = row.x + std.f32.max(0.0, room - used) * (if mark.starts_with(":") { 0.5 } else { 1.0 })
+            }
+        }
+        if out.rows.len() == first { out.rows.push(Row { line: i, lo: start, hi: start, x: pad_x, y: y + pad_y, h, last: true }) }
+        let tall = most.to_f32() * h + pad_y * 2.0
+        out.places.push(Place { top: y, h: tall, row: first })
+        y += tall
+        edges.push(y)
+    }
+    out.boxes.push(Box { shape: .Table, x: 0.0, top, w: cols[n], h: y - top, cols: move cols, edges: move edges })
+    y
+}
+
+/// Lays the page out `width` wide. `files` holds the height of each attachment, in order.
+pub fn Sheet.rows(s: Sheet, width: f32, files: [f32]) -> Rows {
+    let look = s.theme.look()
+    let (left, col) = column(s.theme, s.size, width)
+    let out = Rows { width, left, col }
+    let em = s.size
+    let body = std.f32.round(em * look.line)
+    let code = std.f32.round(em * look.code_size * look.code_line)
+    let step = em * (if width < 760.0 { look.indent } else { look.indent_wide })
+    let n = s.lines.len()
+    let y: f32 = 0.0
+    let prev: Option<u64> = .None
+    let apart = false
+    let file: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let p = s.lines[i].plan
+        if p.kind is .Blank {
+            // Blank lines share the space between two blocks. With the caret in them, or at the end
+            // of the note, each gets a line of its own.
+            let to = i
+            let warm = false
+            while to < n && s.lines[to].plan.kind is .Blank { warm = warm || s.lines[to].plan.warm; to += 1 }
+            let full = (to - i).to_f32() * body
+            let room = if to == n { full } else {
+                let g = if prev is .Some(a) { std.f32.round(gap(look, s.lines[a].plan, s.lines[to].plan, true) * em) } else { 0.0 }
+                if warm { std.f32.max(g, full) } else { g }
+            }
+            let each = room / (to - i).to_f32()
+            for k in i..to {
+                let q = s.lines[k].plan
+                let top = y + (k - i).to_f32() * each
+                out.places.push(Place { top, h: each, row: out.rows.len() })
+                out.rows.push(Row { line: k, lo: q.start, hi: q.end, x: 0.0, y: top, h: each, last: true })
+            }
+            y += room
+            apart = true
+            i = to
+            continue
+        }
+        if prev is .Some(a) && !apart { y += std.f32.round(gap(look, s.lines[a].plan, p, false) * em) }
+        let joined = !apart
+        apart = false
+        let to = i + 1
+        while p.opens && to < n && !s.lines[to].plan.opens && s.lines[to].plan.kind is .Code | .Fence | .Cells | .Dashes
+            && !(s.lines[to - 1].plan.kind is .Fence && to - 1 > i) { to += 1 }
+        let top = y
+        if p.kind is .Cells && !p.raw {
+            y = table(s, look, i, to, y, mut out)
+        } else if p.kind is .Code | .Fence | .Cells | .Dashes {
+            let boxed = p.kind is .Code | .Fence
+            let pad: f32 = if boxed { std.f32.round(em) } else { 0.0 }
+            for k in i..to {
+                let row = out.rows.len()
+                let q = s.lines[k].plan
+                let tall = wrap(s, k, 0, q.end - q.start, pad, col - pad * 2.0, y, code, mut out.rows).to_f32() * code
+                out.places.push(Place { top: y, h: tall, row })
+                y += tall
+            }
+            // A block that isn't closed yet still needs its bottom edge.
+            if boxed && (to - i == 1 || !(s.lines[to - 1].plan.kind is .Fence)) { y += pad }
+            if boxed { out.boxes.push(Box { shape: .Code, x: 0.0, top, w: col, h: y - top }) }
+        } else if p.kind is .File {
+            let h = if file < files.len() { files[file] } else { body }
+            file += 1
+            out.places.push(Place { top: y, h, row: out.rows.len() })
+            out.rows.push(Row { line: i, lo: p.start, hi: p.end, x: 0.0, y, h, last: true })
+            y += h
+        } else {
+            let quote = p.kind is .Quote
+            let x = if quote { look.quote * em } else { p.depth.to_f32() * step }
+            let h = body
+            if p.kind is .Heading { level } { h = std.f32.round(s.lines[i].size * look.head_line[level - 1]) }
+            let row = out.rows.len()
+            let tall = wrap(s, i, p.lead, p.end - p.start, x, std.f32.max(em * 4.0, col - (if quote { x * 2.0 } else { x })), y, h, mut out.rows).to_f32() * h
+            if p.kind is .Heading { level } && look.ruled && level < 3 {
+                tall += std.f32.round(s.lines[i].size * 0.3)
+                out.boxes.push(Box { shape: .Under, x: 0.0, top: y + tall, w: col, h: 1.0 })
+                tall += 1.0
+            }
+            out.places.push(Place { top: y, h: tall, row })
+            if quote {
+                let m = out.boxes.len()
+                if joined && m > 0 && out.boxes[m - 1].shape is .Quote && out.boxes[m - 1].top + out.boxes[m - 1].h == y { out.boxes[m - 1].h = out.boxes[m - 1].h + tall }
+                else { out.boxes.push(Box { shape: .Quote, x: 0.0, top: y, w: look.quote_bar * em, h: tall }) }
+            }
+            y += tall
+        }
+        prev = .Some(to - 1)
+        i = to
+    }
+    out.tall = y
+    out
+}
+
+// Finding places
+
+/// The row that shows the caret at byte `at`.
+pub fn Rows.row_at(r: Rows, s: Sheet, at: u64) -> u64 {
+    let i = s.line_at(at)
+    let row = r.places[i].row
+    while row + 1 < r.rows.len() && r.rows[row + 1].line == i && r.rows[row + 1].lo <= at { row += 1 }
+    row
+}
+
+/// How far byte `at` on `row` is from the left of the column.
+pub fn Rows.x_at(r: Rows, s: Sheet, row: u64, at: u64) -> f32 {
+    let k = r.rows[row]
+    let l = s.lines[k.line]
+    let b = std.num.clamp(at, k.lo, k.hi)
+    k.x + l.xs[b - l.plan.start] - l.xs[k.lo - l.plan.start]
+}
+
+/// The last place the caret can go on `row`. A wrapped row's end belongs to the row below.
+pub fn Rows.row_end(r: Rows, s: Sheet, row: u64) -> u64 {
+    let k = r.rows[row]
+    if k.last { k.hi } else { std.num.max(k.lo, chum.grid.prev(s.text, k.hi)) }
+}
+
+/// The caret position on `row` nearest to `x`.
+pub fn Rows.at_x(r: Rows, s: Sheet, row: u64, x: f32) -> u64 {
+    let k = r.rows[row]
+    let l = s.lines[k.line]
+    if l.plan.kind is .File { return k.lo }
+    let stop = r.row_end(s, row)
+    let want = x - k.x + l.xs[k.lo - l.plan.start]
+    let at = k.lo
+    while at < stop {
+        let next = std.num.min(chum.grid.next(s.text, at).end, stop)
+        if want < (l.xs[at - l.plan.start] + l.xs[next - l.plan.start]) * 0.5 { return at }
+        at = next
+    }
+    stop
+}
+
+/// The line at height `y`. Space between two lines goes to the nearer one.
+pub fn Rows.line_at_y(r: Rows, y: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = r.places.len()
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if r.places[mid].top <= y { lo = mid } else { hi = mid }
+    }
+    if lo + 1 < r.places.len() && y - (r.places[lo].top + r.places[lo].h) > r.places[lo + 1].top - y { lo + 1 } else { lo }
+}
+
+/// The byte nearest to a point.
+pub fn Rows.hit(r: Rows, s: Sheet, x: f32, y: f32) -> u64 {
+    let i = r.line_at_y(y)
+    let best = r.places[i].row
+    let least: f32 = 1.0e9
+    let row = best
+    while row < r.rows.len() && r.rows[row].line == i {
+        let k = r.rows[row]
+        let l = s.lines[i]
+        let right = k.x + l.xs[k.hi - l.plan.start] - l.xs[k.lo - l.plan.start]
+        let dy = std.f32.max(0.0, std.f32.max(k.y - y, y - k.y - k.h))
+        let dx = std.f32.max(0.0, std.f32.max(k.x - x, x - right))
+        // The right row comes first; which cell of a table is the tie-break.
+        let far = dy * 1000.0 + dx
+        if far < least { least = far; best = row }
+        row += 1
+    }
+    r.at_x(s, best, x)
+}
+
+/// The row above or below `row`, or itself at either end. Cells beside each other count as one row.
+pub fn Rows.beside(r: Rows, row: u64, up: bool) -> u64 {
+    let k = r.rows[row]
+    let i = row
+    while if up { i > 0 } else { i + 1 < r.rows.len() } {
+        i = if up { i - 1 } else { i + 1 }
+        let q = r.rows[i]
+        if q.line != k.line || (if up { q.y < k.y } else { q.y > k.y }) { return i }
+    }
+    row
+}

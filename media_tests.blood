@@ -1,0 +1,172 @@
+namespace chum.media
+
+test "files round-trip through Markdown with international names and escaped brackets" {
+    let l = Link { image: true, label: "日本 [new] \\ draft (2).png", name: "日本-new-draft-2.png" }
+    assert parse(l.markdown()) == .Some(l.clone())
+    assert chum.md.strip(l.markdown()) == l.label
+    assert chum.md.plain("# Trip\n${l.markdown()}") == "Trip\n${l.label}"
+    assert parse("![](Attachments/旅.jpg)") == .Some(Link { image: true, label: "旅.jpg", name: "旅.jpg" })
+    assert parse("[Paper](Attachments/A-b_C.pdf)") == .Some(Link { image: false, label: "Paper", name: "A-b_C.pdf" })
+    assert size(1) == "1 byte" && size(2200) == "2.2 KB" && size(1000000) == "1 MB"
+}
+
+test "external links, broken links, and paths outside the library never become cards" {
+    for line in ["", "!", "]", "[](", "[]()", "[](Attachments/)", "[x](Attachments/.hidden)", "[x](Attachments/../../x)", "[x](Attachments/../x)", "[x](Attachments/foo.png#x)", "[x](Attachments/a%2Fb)", "[x](Attachments/\\x)", "[x](Attachments/dir/x)", "[x](Attachments/x?q)", "[x](Attachments/.)", "[a](https://example.org)[b](Attachments/x)", "[x](Attachments/x) more", "![x](file:///tmp/test)", "![x](https://a/b.png)", "[x](a.png)", "text [x](Attachments/a)", "[x\\](Attachments/x)", "[x\nx](Attachments/x)"] {
+        assert parse(line) is .None
+    }
+    let p = chum.flow.page("```\n![unchanged](Attachments/code.png)\n```\n![photo](Attachments/p.png)", 15, 0)
+    assert p.files.len() == 1 && p.rows[p.files[0]].para == 3
+}
+
+test "insert files at a selection, beside Unicode, and at an existing paragraph break" {
+    let l = "[spec](Attachments/plan.pdf)\n![route](Attachments/map.png)"
+    let b = chum.edit.Buffer.new("日👩‍👧本")
+    b.select(chum.edit.Span { lo: "日".len(), hi: "日👩‍👧".len() })
+    b.attach(l)
+    assert b.text == "日\n$l\n本" && b.at == "日\n$l\n".len()
+    b.undo_last()
+    assert b.text == "日👩‍👧本" && b.selected() == "👩‍👧"
+    b.redo_last()
+    assert b.text == "日\n$l\n本"
+    let c = chum.edit.Buffer.new("one\ntwo")
+    c.place(3, false)
+    c.attach(l)
+    assert c.text == "one\n$l\ntwo" && c.at == "one\n$l\n".len()
+    c.undo_last()
+    assert c.text == "one\ntwo" && c.at == 3
+    let d = chum.edit.Buffer.new("")
+    d.attach(l)
+    assert d.text == "$l\n"
+    d.attach("")
+    d.undo_last()
+    assert d.text.is_empty()
+}
+
+test "cards are single stops with deliberate deletion and undo" {
+    let link = "![Photo](Attachments/wide.png)"
+    let b = chum.edit.Buffer.new("above\n$link\nbelow")
+    let p = chum.flow.page(b.text, 12, 0)
+    assert p.files == [1] && p.rows.len() == 3
+    b.place(6, false)
+    b.go(p, .Right, false, 4)
+    assert b.at == 6 + link.len()
+    b.go(p, .WordLeft, false, 4)
+    assert b.at == 6
+    b.go(p, .Down, false, 4)
+    assert b.at == 7 + link.len()
+    b.delete(p, .Left)
+    assert b.selected() == link && b.file_selection(p) == .Some(1)
+    b.delete(p, .Left)
+    assert b.text == "above\nbelow"
+    b.undo_last()
+    assert b.text == "above\n$link\nbelow" && b.selected() == link
+    b.place(6, false)
+    b.write(p, "pre", true)
+    assert b.text == "above\npre\n$link\nbelow" && b.at == 9
+    b.undo_last()
+    b.place(6 + link.len(), false)
+    b.write(p, "post", false)
+    assert b.text == "above\n$link\npost\nbelow"
+}
+
+@tag("seeded")
+test "incremental card and paragraph layout match full reflow through random edits" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let b = chum.edit.Buffer.new("abc\n![Kit](Attachments/kit.jpg)\n[Map](Attachments/map.pdf)\nSome text")
+    let p = chum.flow.page(b.text, 20, 4)
+    let bits: [str; 8] = ["\n", "\n![Long title image](Attachments/trip.png)\n", "```\n", "", "✳️", "\n[b](Attachments/b)\n", "é", "long line to wrap into several rows"]
+    for _ in 0..50 {
+        let rev = b.rev
+        b.place(b.text.floor_char_boundary(random.pick(b.text.len() + 1)), false)
+        if random.pick(4) == 0 { b.place(b.text.floor_char_boundary(random.pick(b.text.len() + 1)), true) }
+        match random.pick(6) {
+            0 => b.undo_last()
+            1 => b.redo_last()
+            2 => b.attach("[file](Attachments/a.pdf)")
+            _ => b.paste(bits[random.pick(8)])
+        }
+        if b.rev != rev { p.change(b.text, 20, 4, b.last.at, b.last.cut, b.last.add) }
+        let expected = chum.flow.page(b.text, 20, 4)
+        assert p.rows == expected.rows && p.paras == expected.paras && p.files == expected.files
+    }
+}
+
+test "local imports preserve binary bytes, make distinct copies and never overwrite" {
+    provide { std.sys.Host, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let dir = "$root/Notes"
+        let path = "$root/Story [new] #4 (日本).pdf"
+        let bytes: Vec<u8> = [0, 1, 2, 255, 0, 8]
+        std.sys.Fs.write(path, bytes)?
+        let a = store(dir, path)
+        assert a is .Some(_)
+        if a is .Some(one) {
+            assert !one.image && one.label.contains("[new]") && one.name.ends_with(".pdf")
+            assert parse(one.markdown()) == .Some(one.clone())
+            let first = "$dir/Attachments/${one.name}"
+            std.sys.write_text(path, "new version")?
+            assert std.sys.Fs.read(first)? == bytes
+            let b = store(dir, path)
+            assert b is .Some(two) && one.name != two.name
+            if b is .Some(two) { assert std.sys.Fs.read_text("$dir/Attachments/${two.name}")? == "new version" }
+            assert std.sys.Fs.read(first)? == bytes
+            let info: [u64; 4] = [0; 4]
+            assert chum.Mac.file_info(0, dir, one.name, 0, mut info) == 1
+            assert info[0] == bytes.len() && info[1] == 0 && info[2] != 0
+            assert chum.Mac.file_info(0, dir, "../x", 0, mut info) == 0
+            assert chum.Mac.file_info(0, dir, "missing.png", 0, mut info) == 0
+        }
+        assert store(dir, dir) is .None
+        assert store(dir, "$root/not-found") is .None
+        assert store(dir, "relative-path") is .None
+        assert store(path, path) is .None
+        assert std.sys.Fs.list("$dir/Attachments")?.len() == 2
+    }
+}
+
+test "symlinks cannot read or write outside the attachment folder" {
+    provide { std.sys.Host, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let dir = "$root/Notes"
+        let source = "$root/original.txt"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all("$root/other")?
+        std.sys.write_text(source, "untouched")?
+        std.sys.Fs.symlink("$root/other", "$dir/Attachments")?
+        assert store(dir, source) is .None
+        assert std.sys.Fs.list("$root/other")?.is_empty()
+        std.sys.Fs.remove("$dir/Attachments")?
+        std.sys.Fs.make_dir_all("$dir/Attachments")?
+        std.sys.Fs.symlink(source, "$dir/Attachments/original.txt")?
+        let info: [u64; 4] = [0; 4]
+        assert chum.Mac.file_info(0, dir, "original.txt", 0, mut info) == 0
+        assert store(dir, "$dir/Attachments/original.txt") is .None
+        assert store(dir, source) is .Some(doc) && doc.name == "original-2.txt"
+        assert std.sys.Fs.read_text(source)? == "untouched"
+    }
+}
+
+test "weird filenames, zero byte files, and attached Markdown are safe and portable" {
+    provide { std.sys.Host, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-names")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let dir = "$root/writing"
+        for original in [".hidden", "🎥.mov", "one\ntwo.txt", "a[1] (final) #%.md", "a Ω.txt", "新しい フォルダ.txt", "end.", "file.tar.gz", "A #1.JPG"] {
+            let from = "$root/$original"
+            std.sys.write_text(from, "")?
+            let result = store(dir, from)
+            assert result is .Some(_)
+            if result is .Some(doc) {
+                assert !doc.image && valid_name(doc.name) && !doc.markdown().contains("\n")
+                assert parse(doc.markdown()) == .Some(doc.clone())
+                assert std.sys.Fs.read("$dir/Attachments/${doc.name}")?.is_empty()
+            }
+        }
+        assert chum.library.list(dir, [])?.is_empty()
+    }
+}

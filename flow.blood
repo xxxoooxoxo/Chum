@@ -1,0 +1,257 @@
+/// Splits a note into paragraphs, and paragraphs into the rows shown on screen.
+namespace chum.flow
+
+@derive(Copy, Eq, Show)
+pub enum Block {
+    Body
+    Heading
+    Quote
+    Item
+    Code
+    Rule
+    Attachment
+}
+
+/// One source line. `mark` is the length of what opens it, such as `## ` or `- `.
+@derive(Copy, Eq, Show)
+pub struct Para {
+    pub start: u64
+    pub end: u64
+    pub block: Block
+    pub mark: u64 = 0
+}
+
+/// One visible row. `indent` is in grid units and is negative when a marker hangs in the margin.
+@derive(Copy, Eq, Show)
+pub struct Row {
+    pub start: u64
+    pub end: u64
+    pub para: u64
+    pub indent: i64
+    /// Whether the paragraph ends here, rather than wrapping onto the next row.
+    pub last: bool
+}
+
+pub struct Page {
+    pub paras: Vec<Para> = []
+    pub rows: Vec<Row> = []
+    /// Logical row numbers. A file is one stop when moving up or down.
+    pub files: Vec<u64> = []
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The length of the list marker at the start of `line`, including a task box.
+pub fn item_mark(line: str) -> u64 {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    if i >= n { return 0 }
+    let b = line.byte(i)
+    if b == '-' || b == '*' || b == '+' {
+        i += 1
+    } else {
+        let from = i
+        while i < n && is_digit(line.byte(i)) { i += 1 }
+        if i == from || i - from > 9 || i >= n { return 0 }
+        if line.byte(i) != '.' && line.byte(i) != ')' { return 0 }
+        i += 1
+    }
+    if i >= n || line.byte(i) != ' ' { return 0 }
+    i += 1
+    if i + 4 <= n && line.byte(i) == '[' && line.byte(i + 2) == ']' && line.byte(i + 3) == ' ' {
+        let c = line.byte(i + 1)
+        if c == ' ' || c == 'x' || c == 'X' { i += 4 }
+    }
+    i
+}
+
+/// The byte inside a task's box: a space, or an `x` when it's done.
+pub fn box_at(text: str, p: Para) -> Option<u64> {
+    if !(p.block is .Item) || p.mark < 6 { return .None }
+    let i = p.start + p.mark - 4
+    if text.byte(i) == '[' && text.byte(i + 2) == ']' { .Some(i + 1) } else { .None }
+}
+
+/// The length of the `#` marks that open a heading, with their space.
+pub fn heading_mark(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && line.byte(i) == '#' { i += 1 }
+    if i == 0 || i > 6 || i >= line.len() || line.byte(i) != ' ' { 0 } else { i + 1 }
+}
+
+priv fn is_rule(line: str) -> bool {
+    let t = line.trim()
+    if t.len() < 3 { return false }
+    let c = t.byte(0)
+    if c != '-' && c != '*' && c != '_' { return false }
+    for i in 0..t.len() { if t.byte(i) != c { return false } }
+    true
+}
+
+priv fn classify(text: str, start: u64, end: u64, mut fenced: bool) -> Para {
+    let line: view str = text[start..end]
+    if line.trim().starts_with("```") {
+        fenced = !fenced
+        return Para { start, end, block: .Code, mark: end - start }
+    }
+    if fenced { return Para { start, end, block: .Code } }
+    if chum.media.parse(line) is .Some(_) { return Para { start, end, block: .Attachment } }
+    let h = heading_mark(line)
+    if h > 0 { return Para { start, end, block: .Heading, mark: h } }
+    if line.starts_with(">") {
+        let mark: u64 = if line.starts_with("> ") { 2 } else { 1 }
+        return Para { start, end, block: .Quote, mark }
+    }
+    if is_rule(line) { return Para { start, end, block: .Rule, mark: end - start } }
+    let m = item_mark(line)
+    if m > 0 { return Para { start, end, block: .Item, mark: m } }
+    Para { start, end, block: .Body }
+}
+
+priv fn wrap(text: str, p: Para, para: u64, cols: u64, hang: u64, mut rows: Vec<Row>) {
+    if p.block is .Attachment {
+        rows.push(Row { start: p.start, end: p.end, para, indent: 0, last: true })
+        return
+    }
+    let mark = if p.block is .Heading | .Quote | .Item { chum.grid.span(text, p.start, p.start + p.mark) } else { 0 }
+    // A heading's marks hang in the margin so its words line up with the text below.
+    let first: i64 = if p.block is .Heading && mark <= hang { 0 - mark.to_i64() } else { 0 }
+    let rest: i64 = if !(p.block is .Heading) && mark * 2 < cols { mark.to_i64() } else { 0 }
+    let limit = cols.to_i64()
+    let from = p.start
+    let at = p.start
+    let brk = p.start
+    let indent = first
+    let x = first
+    while at < p.end {
+        let g = chum.grid.next(text, at)
+        let b = text.byte(at)
+        // Spaces hang past the edge, so a row never starts with one.
+        if b != ' ' && x + g.units.to_i64() > limit && at > from {
+            let cut = if brk > from { brk } else { at }
+            rows.push(Row { start: from, end: cut, para, indent, last: false })
+            from = cut
+            at = cut
+            brk = cut
+            indent = rest
+            x = rest
+            continue
+        }
+        x += g.units.to_i64()
+        at = g.end
+        if b == ' ' || b == '\t' || b == '-' || (g.solo && g.units > chum.grid.CELL) { brk = at }
+    }
+    rows.push(Row { start: from, end: p.end, para, indent, last: true })
+}
+
+/// Lays `text` out in rows of `cols` units, letting markers hang up to `hang` units to the left.
+pub fn page(text: str, cols: u64, hang: u64) -> Page {
+    let out = Page {}
+    let fenced = false
+    let start: u64 = 0
+    loop {
+        let end = text.find_from("\n", start) ?? text.len()
+        let p = classify(text, start, end, mut fenced)
+        if p.block is .Attachment { out.files.push(out.rows.len()) }
+        wrap(text, p, out.paras.len(), cols, hang, mut out.rows)
+        out.paras.push(p)
+        if end >= text.len() { break }
+        start = end + 1
+    }
+    out
+}
+
+/// Updates `p` after an edit replaced `cut` bytes at `at` with `add` bytes, giving `text`. Lines
+/// before and after the edit keep their rows, just moved along.
+pub fn Page.change(mut p: Page, text: str, cols: u64, hang: u64, at: u64, cut: u64, add: u64) {
+    let from = p.rows[p.row_at(at)].para
+    let to = p.rows[p.row_at(at + cut)].para
+    // A code fence restyles everything after it, so an edit near one starts over.
+    let start = p.paras[from].start
+    let stop = p.paras[to].end + add - cut
+    let old_code = false
+    for i in from..to + 1 { if p.paras[i].block is .Code { old_code = true } }
+    if old_code || text[start..stop].contains("```") { p = page(text, cols, hang); return }
+
+    let fresh = Page {}
+    let fenced = false
+    let line = start
+    loop {
+        let end = text.find_from("\n", line) ?? text.len()
+        let q = classify(text, line, end, mut fenced)
+        if q.block is .Attachment { fresh.files.push(fresh.rows.len()) }
+        wrap(text, q, from + fresh.paras.len(), cols, hang, mut fresh.rows)
+        fresh.paras.push(q)
+        if end >= stop { break }
+        line = end + 1
+    }
+    let row_from = p.row_at(start)
+    let row_to = p.row_at(at + cut)
+    while row_to + 1 < p.rows.len() && p.rows[row_to].para == to && p.rows[row_to + 1].para == to { row_to += 1 }
+    let more = fresh.paras.len()
+    let less = to + 1 - from
+    let paras: Vec<Para> = Vec.with_capacity(p.paras.len() + more)
+    for i in 0..from { paras.push(p.paras[i]) }
+    for q in fresh.paras { paras.push(q) }
+    for i in to + 1..p.paras.len() {
+        let q = p.paras[i]
+        paras.push(Para { start: q.start + add - cut, end: q.end + add - cut, ..q })
+    }
+    let rows: Vec<Row> = Vec.with_capacity(p.rows.len() + fresh.rows.len())
+    for i in 0..row_from { rows.push(p.rows[i]) }
+    for r in fresh.rows { rows.push(r) }
+    for i in row_to + 1..p.rows.len() {
+        let r = p.rows[i]
+        rows.push(Row { start: r.start + add - cut, end: r.end + add - cut, para: r.para + more - less, ..r })
+    }
+    if !p.files.is_empty() || !fresh.files.is_empty() {
+        let files: Vec<u64> = []
+        for i in p.files { if i < row_from { files.push(i) } }
+        for i in fresh.files { files.push(row_from + i) }
+        for i in p.files { if i > row_to { files.push(i - (row_to + 1 - row_from) + fresh.rows.len()) } }
+        p.files = move files
+    }
+    p.paras = move paras
+    p.rows = move rows
+}
+
+/// The row that shows the caret at byte `at`.
+pub fn Page.row_at(p: Page, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = p.rows.len()
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if p.rows[mid].start <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// How far byte `at` sits from the left edge of the text column, in units.
+pub fn Page.x_at(p: Page, text: str, row: u64, at: u64) -> i64 {
+    let r = p.rows[row]
+    if p.paras[r.para].block is .Attachment { return 0 }
+    r.indent + chum.grid.span(text, r.start, at).to_i64()
+}
+
+/// The last place the caret can go on `row`. A wrapped row's end belongs to the row below.
+pub fn Page.row_end(p: Page, text: str, row: u64) -> u64 {
+    let r = p.rows[row]
+    if r.last { r.end } else { chum.grid.prev(text, r.end) }
+}
+
+/// The caret position on `row` nearest to `x` units.
+pub fn Page.hit(p: Page, text: str, row: u64, x: f32) -> u64 {
+    if p.paras[p.rows[row].para].block is .Attachment { return p.rows[row].start }
+    let stop = p.row_end(text, row)
+    let at = p.rows[row].start
+    let left = p.rows[row].indent.to_f32()
+    while at < stop {
+        let g = chum.grid.next(text, at)
+        let w = g.units.to_f32()
+        if x < left + w * 0.5 { return at }
+        left += w
+        at = g.end
+    }
+    stop
+}

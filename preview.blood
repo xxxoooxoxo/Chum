@@ -1,0 +1,371 @@
+/// The rendered page: keeping it up to date, editing on it, and scrolling it with the Markdown.
+namespace chum.app
+
+/// The narrowest a window opens to when it holds both pages.
+priv const SPLIT_W: f32 = 880.0
+
+/// The rendered page and what it was made from, kept like `Laid`.
+priv struct Leaf {
+    rev: u64 = 0
+    compose: str = ""
+    caret: Option<u64> = .None
+    files: u64 = 0
+    sheet: chum.sheet.Sheet = chum.sheet.Sheet {}
+    rows: chum.sheet.Rows = chum.sheet.Rows {}
+}
+
+/// A point in the note: a line, how far down it, and any distance past either end.
+@derive(Copy)
+priv struct Point {
+    line: u64
+    part: f32
+    past: f32 = 0.0
+}
+
+/// What the pages still have to scroll to once the turn's changes are laid out.
+@derive(Copy)
+priv enum Follow {
+    None
+    /// The caret, easing or not.
+    Caret { ease: bool }
+    /// The same part of the note as the Markdown.
+    Source
+    /// Keep a point in the note `y` points down the window.
+    Held { point: Point, y: f32 }
+}
+
+/// How wide each page is, and where the rendered one starts.
+@derive(Copy)
+priv struct Panes {
+    source: f32
+    x: f32
+    read: f32
+}
+
+priv fn panes(mode: Mode, w: f32) -> Panes {
+    match mode {
+        .Write => Panes { source: w, x: w, read: 0.0 }
+        .Read => Panes { source: w, x: 0.0, read: w }
+        .Split => { let half = std.f32.round(w / 2.0); Panes { source: half, x: half, read: w - half } }
+    }
+}
+
+/// Whether the caret is on the rendered page.
+fn State.rendered(s: State) -> bool { s.mode is .Read || (s.mode is .Split && s.inside) }
+
+/// Whether the rendered page is what's at `x`.
+fn State.on_leaf(s: State, x: f32) -> bool { !(s.mode is .Write) && x >= panes(s.mode, s.page_w()).x }
+
+/// How big a picture is drawn in a column `col` wide, or nothing for a file shown as a card.
+priv fn picture(s: State, link: chum.media.Link, col: f32) -> (f32, f32) {
+    let info = s.files.get(link.name) ?? FileInfo {}
+    if !link.image || (info.checked && info.w == 0 && (info.decoded || !info.present)) { return (0.0, 0.0) }
+    let ratio = if info.h > 0 { info.w.to_f32() / info.h.to_f32() } else { 1.8 }
+    let w = if info.w > 0 { std.f32.min(col, info.w.to_f32()) } else { col }
+    let h = std.f32.max(1.0, std.f32.round(std.f32.min(560.0, w / ratio)))
+    (std.f32.max(1.0, std.f32.round(std.f32.min(w, h * ratio))), h)
+}
+
+/// The height of every attachment on a page `width` wide.
+fn State.file_heights(s: State, width: f32) -> Vec<f32> {
+    let (_, col) = chum.sheet.column(s.theme, s.size, width)
+    let out: Vec<f32> = []
+    for i in 0..s.leaf.sheet.lines.len() {
+        if !(s.leaf.sheet.lines[i].plan.kind is .File) { continue }
+        let h: f32 = if s.leaf_link(i) is .Some(link) { picture(s, link, col).1 } else { 0.0 }
+        out.push(if h > 0.0 { h } else { FILE_H })
+    }
+    out
+}
+
+/// The attachment on line `i` of the rendered page.
+fn State.leaf_link(s: State, i: u64) -> Option<chum.media.Link> {
+    let p = s.leaf.sheet.lines[i].plan
+    if p.kind is .File { chum.media.parse(s.leaf.sheet.text[p.start..p.end]) } else { .None }
+}
+
+/// Brings the rendered page up to date, and says whether it changed.
+fn State.typeset(mut s: State) -> bool needs { ui.WindowHost } {
+    if s.mode is .Write {
+        if s.leaf.rev > 0 { s.leaf = Leaf {} }
+        return false
+    }
+    // Marks come back around the caret, but not mid-drag: the words would move under the pointer.
+    let caret: Option<u64> = if !s.rendered() { .None } else if !(s.drag is .None) { s.leaf.caret }
+        else { .Some(s.buf.at + (if s.compose.is_empty() { 0 } else { std.num.min(s.compose_at, s.compose.len()) })) }
+    let width = panes(s.mode, s.page_w()).read
+    let k = s.leaf.sheet
+    let same = s.leaf.rev == s.buf.rev && s.leaf.caret == caret && s.leaf.compose == s.compose
+        && k.theme == s.theme && k.size == s.size && k.host == s.host
+    if same && s.leaf.rows.width == width && s.leaf.files == s.files_rev { return false }
+    // A picture that loads above what's being read shouldn't push it down.
+    let first: u64 = if same && s.read > 0.0 { s.leaf.rows.line_at_y(s.read) } else { 0 }
+    let before: f32 = if first > 0 { s.leaf.rows.places[first].top } else { 0.0 }
+    if !same {
+        if s.compose.is_empty() {
+            s.leaf.sheet.set(s.buf.text, s.laid.page.paras, caret, s.theme, s.size, s.host)
+        } else {
+            let text = shown(s)
+            s.leaf.sheet.set(text, chum.flow.page(text, 1_000_000, 0).paras, caret, s.theme, s.size, s.host)
+        }
+        s.leaf.rev = s.buf.rev
+        s.leaf.caret = caret
+        s.leaf.compose = s.compose.clone()
+    }
+    s.leaf.files = s.files_rev
+    let heights = s.file_heights(width)
+    s.leaf.rows = s.leaf.sheet.rows(width, heights)
+    if first > 0 { s.read += s.leaf.rows.places[first].top - before }
+    s.read = std.f32.max(0.0, std.f32.min(s.read_max(), s.read))
+    true
+}
+
+// Scrolling
+
+/// The furthest the rendered page scrolls.
+fn State.read_max(s: State) -> f32 {
+    let tall = TOP + s.leaf.rows.tall
+    let h = s.view_h()
+    if tall + FOOT <= h { 0.0 } else { tall - h * 0.5 }
+}
+
+/// How far through its scrolling a page is, from 0 to 1.
+fn State.share(s: State, leaf: bool) -> f32 {
+    let (_, hi) = s.limits(s.metrics(), s.laid.page.rows.len())
+    let max = if leaf { s.read_max() } else { hi }
+    if max > 0.0 { std.f32.max(0.0, std.f32.min(1.0, (if leaf { s.read } else { s.scroll }) / max)) } else { 0.0 }
+}
+
+/// Where line `i` starts on a page, from its first line, or where the page ends.
+fn State.line_top(s: State, leaf: bool, i: u64) -> f32 {
+    if leaf { return if i < s.leaf.rows.places.len() { s.leaf.rows.places[i].top } else { s.leaf.rows.tall } }
+    let p = s.laid.page
+    row_y(s.laid.cards, s.metrics().line, if i < p.paras.len() { p.row_at(p.paras[i].start) } else { p.rows.len() })
+}
+
+fn State.point_at(s: State, leaf: bool, y: f32) -> Point {
+    let n = s.laid.page.paras.len()
+    if y < 0.0 { return Point { line: 0, part: 0.0, past: y } }
+    let end = s.line_top(leaf, n)
+    if y >= end { return Point { line: n, part: 0.0, past: y - end } }
+    let lo: u64 = 0
+    let hi = n
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if s.line_top(leaf, mid) <= y { lo = mid } else { hi = mid }
+    }
+    let top = s.line_top(leaf, lo)
+    let tall = s.line_top(leaf, lo + 1) - top
+    Point { line: lo, part: if tall > 0.0 { (y - top) / tall } else { 0.0 } }
+}
+
+/// Scrolls a page so `p` is `y` points down the window, or as near as it goes.
+priv fn State.bring(mut s: State, leaf: bool, p: Point, y: f32) {
+    let top = s.line_top(leaf, p.line)
+    let to = std.f32.round(TOP + top + (s.line_top(leaf, p.line + 1) - top) * p.part + p.past - y)
+    if leaf { s.read = std.f32.max(0.0, std.f32.min(s.read_max(), to)); return }
+    let (lo, hi) = s.limits(s.metrics(), s.laid.page.rows.len())
+    s.scroll = std.f32.max(lo, std.f32.min(hi, to))
+}
+
+/// Scrolls the other page to match this one, `y` points down the window.
+fn State.align(mut s: State, leaf: bool, y: f32) {
+    let p = s.point_at(leaf, (if leaf { s.read } else { s.scroll }) + y - TOP)
+    s.bring(!leaf, p, y)
+}
+
+/// Keeps the same part of the note showing through whatever changes this turn.
+fn State.hold(mut s: State) {
+    let leaf = s.rendered()
+    let y = s.share(leaf) * s.view_h()
+    s.follow = .Held { point: s.point_at(leaf, (if leaf { s.read } else { s.scroll }) + y - TOP), y }
+}
+
+/// Scrolls the pages now that they're laid out.
+fn State.catch_up(mut s: State) needs { ui.WindowHost } {
+    let k = s.leaf.sheet
+    if s.rendered() && s.drag is .None && s.compose.is_empty() && !s.buf.has_selection() {
+        // What only shapes a line isn't on the page, so the caret can't be in it.
+        let words = k.words_at(k.line_at(s.buf.at))
+        if s.buf.at < words { s.buf.place(words, false); s.typeset() }
+    }
+    let to = s.follow
+    s.follow = .None
+    match to {
+        .None => ()
+        .Caret { ease } => {
+            if s.mode is .Write { return }
+            let at = s.spot(s.buf.at)
+            if s.rendered() {
+                let room = std.f32.round(s.size * 1.65)
+                let y = at.y + s.read
+                let next = s.read
+                if at.y < BAR + room { next = y - BAR - room }
+                else if at.y + at.h > s.view_h() - FOOT - room { next = std.f32.min(y - BAR, y + at.h + room + FOOT - s.view_h()) }
+                next = std.f32.round(std.f32.max(0.0, std.f32.min(s.read_max(), next)))
+                if next != s.read { s.glide = ease; s.read = next }
+                at = s.spot(s.buf.at)
+            }
+            if s.mode is .Split { s.align(s.inside, at.y) }
+        }
+        .Source => if s.mode is .Split { s.align(false, s.share(false) * s.view_h()) }
+        .Held { point, y } => {
+            s.glide = false
+            if !(s.mode is .Read) { s.bring(false, point, y) }
+            if !(s.mode is .Write) { s.bring(true, point, y) }
+        }
+    }
+}
+
+/// Changes what the window shows, staying on the same part of the note.
+fn State.show(mut s: State, to: Mode) needs { chum.Mac, std.sys.Fs } {
+    if to == s.mode { return }
+    s.hold()
+    if !(to is .Write) { s.beside = to is .Split }
+    // Two pages need more room than one, so the window makes some and gives it back after.
+    if to is .Split && s.page_w() < SPLIT_W && !s.full {
+        s.narrow = s.page_w()
+        let _ = s.widen(SPLIT_W + s.side_w(), 0.5)
+    } else if s.mode is .Split && s.narrow > 0.0 {
+        if s.page_w() == SPLIT_W && !s.full { let _ = s.widen(s.narrow + s.side_w(), 0.5) }
+        s.narrow = 0.0
+    }
+    s.mode = to
+    s.inside = false
+    s.drag = .None
+    s.chrome = true
+    // Up and Down aim for a column, and the pages don't share columns.
+    s.buf.place(s.buf.at, true)
+    s.remember()
+}
+
+// Finding things on the page
+
+/// A point in the window as a point on the rendered page, from its column and first line.
+priv fn State.leaf_point(s: State, x: f32, y: f32) -> (f32, f32) {
+    (x - panes(s.mode, s.page_w()).x - s.leaf.rows.left, y + s.read - TOP)
+}
+
+fn State.leaf_offset(s: State, x: f32, y: f32) -> u64 {
+    let (px, py) = s.leaf_point(x, y)
+    let at = if py < 0.0 { 0 } else if py > s.leaf.rows.tall { s.leaf.sheet.text.len() } else { s.leaf.rows.hit(s.leaf.sheet, px, py) }
+    // Text still being composed isn't in the note yet.
+    let extra = s.leaf.compose.len()
+    if at <= s.buf.at || extra == 0 { at } else { std.num.max(s.buf.at, at.saturating_sub(extra)) }
+}
+
+/// The task box at a point, as the byte inside it.
+fn State.leaf_box(s: State, x: f32, y: f32) -> Option<u64> {
+    let (px, py) = s.leaf_point(x, y)
+    if py < 0.0 || py > s.leaf.rows.tall { return .None }
+    let i = s.leaf.rows.line_at_y(py)
+    if !(s.leaf.sheet.lines[i].plan.bullet is .Box { .. }) { return .None }
+    let k = s.leaf.rows.rows[s.leaf.rows.places[i].row]
+    if py > k.y + k.h || px < k.x - s.size * 2.0 || px >= k.x { return .None }
+    chum.flow.box_at(s.buf.text, s.laid.page.paras[i])
+}
+
+/// The attachment at a point, as its place in `laid.cards`.
+fn State.leaf_card(s: State, x: f32, y: f32) -> Option<u64> {
+    let (px, py) = s.leaf_point(x, y)
+    if px < 0.0 || px > s.leaf.rows.col || py < 0.0 || py > s.leaf.rows.tall { return .None }
+    let i = s.leaf.rows.line_at_y(py)
+    let k = s.leaf.rows.places[i]
+    let link = s.leaf_link(i)?
+    let (w, _) = picture(s, link, s.leaf.rows.col)
+    if py < k.top || py > k.top + k.h || (w > 0.0 && px > w) { return .None }
+    let n: u64 = 0
+    for j in 0..i { if s.leaf.sheet.lines[j].plan.kind is .File { n += 1 } }
+    if n < s.laid.cards.len() { .Some(n) } else { .None }
+}
+
+/// Where byte `at` is beside the sidebar.
+fn State.leaf_spot(s: State, at: u64) -> ui.Rect {
+    let r = s.leaf.rows
+    let row = r.row_at(s.leaf.sheet, at)
+    let k = r.rows[row]
+    ui.Rect.new(panes(s.mode, s.page_w()).x + r.left + r.x_at(s.leaf.sheet, row, at), TOP + k.y - s.read, 2.0, k.h)
+}
+
+/// Opens the link at a point, or puts the caret there if there isn't one.
+fn State.follow_link(mut s: State, x: f32, y: f32) needs { ui.WindowHost, chum.Mac } {
+    let at = s.leaf_offset(x, y)
+    let p = s.leaf.sheet.lines[s.leaf.sheet.line_at(at)].plan
+    if !(p.kind is .Code | .Fence | .File) {
+        for m in chum.md.marks(s.buf.text, p.start + p.lead, p.end) {
+            if !(m.style is .Link | .Image) || at < m.lo || at > m.hi { continue }
+            let words = s.buf.text[m.to + 2..m.hi - 1].trim().split(" ")
+            if chum.Mac.open_link(words[0]) == 0 { s.tell("Can’t open that link") }
+            return
+        }
+    }
+    s.inside = true
+    s.buf.place(at, false)
+}
+
+// Editing on the page
+
+/// Moves the caret through the note as it reads.
+fn State.go_leaf(mut s: State, to: chum.edit.Move, extend: bool) {
+    let k = s.leaf.sheet
+    let r = s.leaf.rows
+    let from = s.buf.at
+    let row = r.row_at(k, from)
+    if to is .RowStart { s.buf.place(std.num.max(r.rows[row].lo, k.words_at(r.rows[row].line)), extend); return }
+    if to is .RowEnd { s.buf.place(r.row_end(k, row), extend); return }
+    if to is .Up | .Down | .PageUp | .PageDown {
+        let up = to is .Up | .PageUp
+        let x = s.buf.aim() ?? r.x_at(k, row, from)
+        let next = r.beside(row, up)
+        if to is .PageUp | .PageDown {
+            let step = std.f32.max(s.size * 2.0, s.view_h() - BAR - FOOT - s.size * 2.0)
+            next = r.row_at(k, r.hit(k, x, r.rows[row].y + (if up { 0.0 - step } else { step })))
+        }
+        let q = r.rows[next]
+        let at = if next == row { if up { k.words_at(0) } else { s.buf.text.len() } }
+            else if k.lines[q.line].plan.kind is .Cells { r.hit(k, x, q.y + q.h / 2.0) } else { r.at_x(k, next, x) }
+        s.buf.place_aimed(at, extend, x)
+        return
+    }
+    s.buf.go(s.laid.page, to, extend, 1)
+    // What only shapes a line isn't on the page, so step over it.
+    let i = k.line_at(s.buf.at)
+    let start = k.lines[i].plan.start
+    if s.buf.at >= k.words_at(i) { return }
+    s.buf.place(if to is .Left | .WordLeft && start > 0 { start - 1 } else { k.words_at(i) }, extend)
+}
+
+/// Deletes on the rendered page. At the start of a heading, list item or quote, that makes it plain.
+fn State.delete_leaf(mut s: State, to: chum.edit.Move) {
+    let k = s.leaf.sheet
+    let at = s.buf.at
+    let i = k.line_at(at)
+    let p = k.lines[i].plan
+    let words = k.words_at(i)
+    if !s.buf.has_selection() {
+        if to is .Left | .WordLeft | .RowStart && at == words && p.lead > 0 { s.buf.erase(chum.edit.Span { lo: p.start, hi: words }); return }
+        if to is .Right | .WordRight && at == p.end && i + 1 < k.lines.len() && k.lines[i + 1].plan.lead > 0 {
+            s.buf.erase(chum.edit.Span { lo: at, hi: k.words_at(i + 1) })
+            return
+        }
+        if to is .RowStart | .RowEnd && !(p.kind is .File) {
+            let row = s.leaf.rows.row_at(k, at)
+            let edge = if to is .RowStart { std.num.max(s.leaf.rows.rows[row].lo, words) } else { s.leaf.rows.row_end(k, row) }
+            if edge != at { s.buf.erase(chum.edit.Span { lo: std.num.min(edge, at), hi: std.num.max(edge, at) }); return }
+        }
+    }
+    s.buf.delete(s.laid.page, to)
+}
+
+/// Return on the rendered page. At the start of a heading, it moves the whole heading down.
+fn State.newline_leaf(mut s: State) {
+    let k = s.leaf.sheet
+    let p = k.lines[k.line_at(s.buf.at)].plan
+    if p.kind is .Heading { .. } && s.buf.at == p.start + p.lead && !s.buf.has_selection() {
+        s.buf.place(p.start, false)
+        s.buf.newline()
+        s.buf.place(p.start + 1 + p.lead, false)
+        return
+    }
+    s.buf.newline()
+}

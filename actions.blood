@@ -1,0 +1,81 @@
+/// The list behind Command-K: everything Chum can do, with the keys that do it.
+namespace chum.app
+
+pub struct Action {
+    pub name: str
+    pub keys: str
+    pub cmd: Cmd
+    /// For things that are either on or off, which they are.
+    pub on: Option<bool> = .None
+}
+
+/// The actions that match what's typed, in a steady order.
+priv fn actions(s: State) -> Vec<Action> {
+    if s.panel is .Themes {
+        let out: Vec<Action> = []
+        for t in chum.theme.ALL { out.push(Action { name: t.name(), keys: "", cmd: .Theme { to: t }, on: .Some(s.theme == t) }) }
+        if !s.query.trim().is_empty() { out.retain { a => matches(a.name, s.query) } }
+        return out
+    }
+    let pinned = s.is_pinned(s.path)
+    let all: Vec<Action> = [
+        Action { name: "New Note", keys: "⌘N", cmd: .New }
+        Action { name: "Browse Notes", keys: "⌘P", cmd: .Open { panel: .Notes } }
+        Action { name: "Today’s Note", keys: "⌘T", cmd: .Today }
+        Action { name: "Find in Note", keys: "⌘F", cmd: .Open { panel: .Find } }
+        Action { name: "Attach Images or Files…", keys: "⇧⌘A", cmd: .Attach }
+        Action { name: if pinned { "Unpin Note" } else { "Pin Note" }, keys: "⇧⌘P", cmd: .Pin }
+        Action { name: "Copy Open Tasks as List", keys: "⇧⌘C", cmd: .CopyTasks }
+        Action { name: "Clear Finished Tasks", keys: "", cmd: .ClearDone }
+        Action { name: "Copy Note as Markdown", keys: "", cmd: .CopyNote }
+        Action { name: "Copy Note as Plain Text", keys: "", cmd: .CopyPlain }
+        Action { name: "Sidebar", keys: "⌃⌘S", cmd: .Sidebar, on: .Some(s.sidebar) }
+        Action { name: "Preview", keys: "⌘R", cmd: .Render, on: .Some(!(s.mode is .Write)) }
+        Action { name: "Split Preview", keys: "⇧⌘R", cmd: .Beside, on: .Some(s.mode is .Split) }
+        Action { name: "Preview Theme…", keys: "", cmd: .Open { panel: .Themes } }
+        Action { name: "Full Screen", keys: "⌃⌘F", cmd: .FullScreen, on: .Some(s.full) }
+        Action { name: "Focus Mode", keys: "⌘D", cmd: .Focus, on: .Some(!(s.focus is .Off)) }
+        Action { name: "Keep on Top", keys: "", cmd: .OnTop, on: .Some(s.on_top) }
+        Action { name: "Fit Window to Note", keys: "", cmd: .Fit, on: .Some(s.hugs()) }
+        Action { name: "Check Spelling", keys: "", cmd: .Spelling, on: .Some(s.spelling) }
+        Action { name: "Double-Tap Shift to Swab and Show", keys: "", cmd: .Gestures, on: .Some(s.gestures) }
+        Action { name: "Next Misspelling", keys: "⌘;", cmd: .NextTypo }
+        Action { name: "Heading 1", keys: "⌥⌘1", cmd: .Shape { to: .Heading { level: 1 } } }
+        Action { name: "Heading 2", keys: "⌥⌘2", cmd: .Shape { to: .Heading { level: 2 } } }
+        Action { name: "Heading 3", keys: "⌥⌘3", cmd: .Shape { to: .Heading { level: 3 } } }
+        Action { name: "Task List", keys: "⇧⌘9", cmd: .Shape { to: .Task } }
+        Action { name: "Bullet List", keys: "⇧⌘8", cmd: .Shape { to: .Bullet } }
+        Action { name: "Numbered List", keys: "⇧⌘7", cmd: .Shape { to: .Ordered } }
+        Action { name: "Quote", keys: "⇧⌘B", cmd: .Shape { to: .Quote } }
+        Action { name: "Tick Task", keys: "⌘↩", cmd: .Tick }
+        Action { name: "Bold", keys: "⌘B", cmd: .Bold }
+        Action { name: "Italic", keys: "⌘I", cmd: .Italic }
+        Action { name: "Strikethrough", keys: "⇧⌘S", cmd: .Strike }
+        Action { name: "Highlight", keys: "⇧⌘H", cmd: .Highlight }
+        Action { name: "Code", keys: "⌘E", cmd: .Code }
+        Action { name: "Code Block", keys: "⌥⌘C", cmd: .Fence }
+        Action { name: "Link", keys: "⌘L", cmd: .Link }
+        Action { name: "Back", keys: "⌘[", cmd: .Back }
+        Action { name: "Forward", keys: "⌘]", cmd: .Forward }
+        Action { name: "Bigger Text", keys: "⌘+", cmd: .Bigger }
+        Action { name: "Smaller Text", keys: "⌘−", cmd: .Smaller }
+        Action { name: "Show in Finder", keys: "", cmd: .Reveal }
+        Action { name: "Move to Trash", keys: "⇧⌘⌫", cmd: .Trash }
+        Action { name: "Quit Chum", keys: "⌘Q", cmd: .Quit }
+    ]
+    if s.selected_card() is .Some(_) {
+        all.push(Action { name: "Preview Attachment", keys: "Space", cmd: .Preview })
+        all.push(Action { name: "Show Attachment in Finder", keys: "", cmd: .RevealFile })
+        all.push(Action { name: "Copy File", keys: "", cmd: .CopyFile })
+        all.push(Action { name: "Remove Attachment from Note", keys: "⌫", cmd: .RemoveFile })
+    }
+    if s.query.trim().is_empty() { return all }
+    all.retain { a => matches(a.name, s.query) }
+    all
+}
+
+/// Whether every word typed appears somewhere in the name.
+priv fn matches(name: str, typed: str) -> bool {
+    for w in typed.trim().split(" ") { if !w.is_empty() && chum.find.first(name, w, 0) is .None { return false } }
+    true
+}

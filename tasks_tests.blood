@@ -1,0 +1,34 @@
+namespace chum.tasks
+
+priv const NOTE: str = "# Bucket\n\n- [ ] One\n- [x] Two\n- [ ] Three\n      more of it\nafter\n- plain"
+
+priv fn all(text: str) -> chum.edit.Span { chum.edit.Span { lo: 0, hi: text.len() } }
+
+test "taking tasks lists what's open and ticks it" {
+    let (out, ticked, n) = take(NOTE, all(NOTE))
+    assert n == 2
+    assert out == "- One\n- Three\n  more of it"
+    assert ticked == "# Bucket\n\n- [x] One\n- [x] Two\n- [x] Three\n      more of it\nafter\n- plain"
+    let (none, same, zero) = take(ticked, all(ticked))
+    assert none == "" && same == ticked && zero == 0
+}
+
+test "only tasks inside the selection are taken" {
+    let at = NOTE.find("Three")?
+    let (out, _, n) = take(NOTE, chum.edit.Span { lo: at, hi: at + 2 })
+    assert n == 1 && out == "- Three\n  more of it"
+}
+
+test "clearing removes finished tasks and their lines" {
+    let (out, n) = clear_done("- [x] a\n      b\n- [ ] c\n- [x] d")
+    assert n == 2 && out == "- [ ] c\n"
+}
+
+test "swabbed text becomes one task at the end of the Bucket" {
+    let one = add("", "  Hello there \n")
+    assert one == "# Bucket\n\n- [ ] Hello there"
+    let two = add(one, "First line\r\n\r\n  second line")
+    assert two == "# Bucket\n\n- [ ] Hello there\n- [ ] First line\n      second line"
+    assert list(two, all(two)).len() == 2
+    assert list(two, all(two))[1].text == "First line\nsecond line"
+}

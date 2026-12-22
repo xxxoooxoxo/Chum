@@ -1,0 +1,83 @@
+/// Files are ordinary relative Markdown links. Only standalone links to one
+/// local component in Attachments are eligible for a preview.
+namespace chum.media
+
+@derive(Eq, Show, std.Json)
+pub struct Link {
+    pub image: bool
+    pub label: str
+    pub name: str
+}
+
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name.starts_with(".") { return false }
+    for b in 0..name.len() {
+        let c = name.byte(b)
+        if c >= 128 || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' { continue }
+        if c != '-' && c != '.' && c != '_' { return false }
+    }
+    true
+}
+
+pub fn Link.markdown(link: Link) -> str {
+    let lead = if link.image { "!" } else { "" }
+    let label = link.label.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]").replace("\r", " ").replace("\n", " ")
+    "$lead[$label](Attachments/${link.name})"
+}
+
+pub fn parse(line: str) -> Option<Link> {
+    let image = line.starts_with("![")
+    if !image && !line.starts_with("[") { return .None }
+    let sep = "](Attachments/"
+    if !line.ends_with(")") { return .None }
+    let start: u64 = if image { 2 } else { 1 }
+    let stop = line.find_from(sep, start) ?? line.len()
+    if stop >= line.len() { return .None }
+    let name = line[stop + sep.len()..line.len() - 1].clone()
+    if !valid_name(name) { return .None }
+    // Reject multiple links, unescaped brackets and malformed escapes. A
+    // hand-written URL, inline link or damaged line stays editable source.
+    let label: str = ""
+    let from = start
+    let i = start
+    while i < stop {
+        let b = line.byte(i)
+        if b == '[' || b == ']' || b < 32 || b == 127 { return .None }
+        if b == '\\' {
+            if i + 1 >= stop { return .None }
+            let escaped = line.byte(i + 1)
+            if escaped != '\\' && escaped != '[' && escaped != ']' { return .None }
+            label.push(line[from..i])
+            i += 1
+            from = i
+        }
+        i += 1
+    }
+    label.push(line[from..stop])
+    if label.is_empty() { label = name.clone() }
+    .Some(Link { image, label: move label, name: move name })
+}
+
+pub fn size(bytes: u64) -> str {
+    if bytes == 1 { return "1 byte" }
+    if bytes < 1000 { return "$bytes bytes" }
+    let scale: u64 = 1000
+    let unit: str = "KB"
+    if bytes >= 1_000_000_000 { scale = 1_000_000_000; unit = "GB" }
+    else if bytes >= 1_000_000 { scale = 1_000_000; unit = "MB" }
+    let tens = bytes / (scale / 10)
+    let whole = tens / 10
+    if whole >= 10 || tens % 10 == 0 { "$whole $unit" } else { "$whole.${tens % 10} $unit" }
+}
+
+/// One file, returned by the native picker/paste/drop queue or supplied by an
+/// explicit local path. An unreadable item never produces a Markdown link.
+pub fn store(dir: str, path: str) -> Option<Link> needs { chum.Mac } {
+    let out: [u8; 8192] = [0; 8192]
+    let n = chum.Mac.store_file(dir, path, mut out)
+    if n == 0 { return .None }
+    let decoded = try std.json.decode<Link>(std.text.from_utf8_lossy(out[0..n]))
+    let .Ok(link) = decoded else { return .None }
+    if !valid_name(link.name) { return .None }
+    .Some(link.clone())
+}

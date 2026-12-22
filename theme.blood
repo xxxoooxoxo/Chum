@@ -1,0 +1,195 @@
+/// The looks a note can have once it's rendered. They follow the six templates in iA Writer's
+/// preview: the same faces, sizes and spacing, each with a light and a dark side.
+namespace chum.theme
+
+@derive(Copy, Eq, Show)
+pub enum Theme { Sans, Serif, Mono, Duo, Quattro, GitHub }
+
+pub const ALL: [Theme; 6] = [.Sans, .Serif, .Mono, .Duo, .Quattro, .GitHub]
+
+/// Where each family's four styles start: regular, bold, italic, then both.
+pub const DUO: u8 = 16
+pub const MONO: u8 = 20
+pub const QUATTRO: u8 = 24
+pub const SANS: u8 = 28
+pub const SERIF: u8 = 32
+/// Italics for the system font, which only offers its upright styles by name.
+pub const ITALIC: u8 = 36
+
+/// The families in `assets/fonts`, and the first slot for each.
+pub struct Family {
+    pub slot: u8
+    pub file: str
+}
+
+pub fn families() -> Vec<Family> {
+    [
+        Family { slot: DUO, file: "iAWriterDuoS" }
+        Family { slot: MONO, file: "iAWriterMonoS" }
+        Family { slot: QUATTRO, file: "iAWriterQuattroS" }
+        Family { slot: SANS, file: "IBMPlexSans" }
+        Family { slot: SERIF, file: "IBMPlexSerif" }
+    ]
+}
+
+/// Every font file or name and the slot it goes in, given the folder that holds the files.
+pub fn fonts(dir: str) -> Vec<(u8, str)> {
+    let styles: [str; 4] = ["Regular", "Bold", "Italic", "BoldItalic"]
+    let out: Vec<(u8, str)> = []
+    for f in families() { for i in 0..4u64 { out.push((f.slot + i.to_u8(), "$dir/${f.file}-${styles[i]}.ttf")) } }
+    out.push((ITALIC, "HelveticaNeue-Italic"))
+    out.push((ITALIC + 1, "HelveticaNeue-BoldItalic"))
+    out
+}
+
+pub fn Theme.name(t: Theme) -> str {
+    match t { .Sans => "Sans", .Serif => "Serif", .Mono => "Mono", .Duo => "Duo", .Quattro => "Quattro", .GitHub => "GitHub" }
+}
+
+/// Its place in `ALL`, which is how settings remember it.
+pub fn Theme.index(t: Theme) -> u64 {
+    for i in 0..ALL.len() { if ALL[i] == t { return i } }
+    0
+}
+
+/// How a theme sets type. Lengths are in ems of the body text.
+pub struct Look {
+    pub line: f32
+    /// The widest a line of text gets.
+    pub measure: f32
+    /// Space between paragraphs, and between neighbouring list items.
+    pub gap: f32
+    pub tight: f32
+    /// Sizes and line heights of heading levels 1 to 6.
+    pub head: [f32; 6]
+    pub head_line: [f32; 6]
+    /// Space over and under heading levels 1, 2 and 3 or more, and between a title and subtitle.
+    pub above: [f32; 3]
+    pub below: [f32; 3]
+    pub pair: f32
+    /// Whether the two biggest headings are underlined.
+    pub ruled: bool = false
+    pub rule_gap: f32
+    pub rule_h: f32 = 0.0
+    /// How far each list level goes in, in a narrow page and a wide one.
+    pub indent: f32
+    pub indent_wide: f32
+    pub bullet: str = "•"
+    pub bullet_back: f32
+    /// How far quotes go in, and the bar beside them, if there is one.
+    pub quote: f32
+    pub quote_bar: f32 = 0.0
+    pub quote_italic: bool = false
+    pub code_size: f32
+    pub code_line: f32
+    pub code_radius: f32 = 2.0
+    /// Room on either side of code in a sentence.
+    pub chip: f32 = 0.16
+    pub table_size: f32
+    pub table_line: f32
+    pub cell_x: f32
+    pub cell_y: f32
+    /// Whether tables are boxed in and as wide as their words, rather than ruled and full width.
+    pub grid: bool = false
+    /// Whether links are underlined, rather than coloured.
+    pub underline: bool = true
+}
+
+/// Colours, as `0xrrggbb`.
+pub struct Inks {
+    pub bg: u32
+    pub text: u32
+    /// Marks, finished tasks and quotes in some themes.
+    pub muted: u32
+    pub link: u32
+    pub rule: u32
+    pub table: u32
+    /// Behind code blocks, and behind code in a sentence.
+    pub code: u32
+    pub chip: u32
+    pub lit: u32
+    /// Behind every other row of a table.
+    pub stripe: u32
+}
+
+priv const EVEN: [f32; 6] = [1.0; 6]
+
+/// What the three manuscript themes share.
+priv fn manuscript(line: f32, code_size: f32) -> Look {
+    Look {
+        line, measure: 38.0, gap: 1.8125, tight: 0.0
+        head: EVEN, head_line: [line; 6], above: [1.8125; 3], below: [1.8125, 1.8125, 0.0], pair: 0.875
+        rule_gap: 1.8125, indent: 2.4286, indent_wide: 2.5, bullet: "–", bullet_back: 1.25
+        quote: 1.0, quote_bar: 0.175, code_size, code_line: line
+        table_size: 0.875, table_line: 1.7143, cell_x: 0.625, cell_y: 0.625
+    }
+}
+
+pub fn Theme.look(t: Theme) -> Look {
+    match t {
+        .Sans => Look {
+            line: 1.65, measure: 37.5, gap: 1.6667, tight: 0.0
+            head: [1.2778, 1.1667, 1.0, 1.0, 1.0, 1.0], head_line: [1.3043, 1.4286, 1.6667, 1.6667, 1.6667, 1.6667]
+            above: [3.3333, 3.3333, 1.6667], below: [3.3333, 1.9444, 0.0], pair: 0.8333
+            rule_gap: 1.6667, indent: 1.5, indent_wide: 2.2222, bullet_back: 1.1111
+            quote: 1.3333, quote_italic: true, code_size: 0.94, code_line: 1.65
+            table_size: 0.8333, table_line: 1.6, cell_x: 0.5556, cell_y: 0.5556
+        }
+        .Serif => Look {
+            line: 1.65, measure: 37.5, gap: 1.6316, tight: 0.0
+            head: [1.2105, 1.1053, 1.0, 1.0, 1.0, 1.0], head_line: [1.3478, 1.4762, 1.6316, 1.6316, 1.6316, 1.6316]
+            above: [3.2632, 3.2632, 1.6316], below: [3.2632, 1.6316, 0.0], pair: 0.8421
+            rule_gap: 1.6316, indent: 1.5, indent_wide: 2.1053, bullet_back: 1.1053
+            quote: 1.2632, quote_italic: true, code_size: 0.94, code_line: 1.65
+            table_size: 0.8421, table_line: 1.5625, cell_x: 0.5263, cell_y: 0.5263
+        }
+        .Mono => manuscript(1.76, 1.0)
+        .Duo => manuscript(1.76, 1.0)
+        .Quattro => manuscript(1.65, 0.94)
+        .GitHub => Look {
+            line: 1.5, measure: 46.0, gap: 1.0, tight: 0.25
+            head: [2.0, 1.5, 1.25, 1.0, 0.875, 0.85], head_line: [1.25; 6]
+            above: [1.5; 3], below: [1.0; 3], pair: 1.5, ruled: true
+            rule_gap: 1.5, rule_h: 0.25, indent: 2.0, indent_wide: 2.0, bullet_back: 1.0
+            quote: 1.0, quote_bar: 0.25, code_size: 0.85, code_line: 1.45, code_radius: 6.0, chip: 0.34
+            table_size: 1.0, table_line: 1.5, cell_x: 0.8125, cell_y: 0.375, grid: true, underline: false
+        }
+    }
+}
+
+pub fn Theme.inks(t: Theme, light: bool) -> Inks {
+    if t is .GitHub {
+        return if light {
+            Inks { bg: 0xffffff, text: 0x1f2328, muted: 0x59636e, link: 0x0969da, rule: 0xd1d9e0, table: 0xd1d9e0, code: 0xf6f8fa, chip: 0xeff1f3, lit: 0xfff8c5, stripe: 0xf6f8fa }
+        } else {
+            Inks { bg: 0x0d1117, text: 0xf0f6fc, muted: 0x9198a1, link: 0x4493f8, rule: 0x3d444d, table: 0x3d444d, code: 0x151b23, chip: 0x1f242b, lit: 0x272215, stripe: 0x151b23 }
+        }
+    }
+    if light {
+        Inks { bg: 0xfcfcfc, text: 0x1a1a1a, muted: 0x999999, link: 0x1a1a1a, rule: 0x1a1a1a, table: 0xe6e6e6, code: 0xf0f0f0, chip: 0xf0f0f0, lit: 0xfff59d, stripe: 0xfcfcfc }
+    } else {
+        Inks { bg: 0x101010, text: 0xcccccc, muted: 0x808080, link: 0xcccccc, rule: 0xcccccc, table: 0x666666, code: 0x1e1e1e, chip: 0x1e1e1e, lit: 0x5c5215, stripe: 0x101010 }
+    }
+}
+
+/// The face for body text in a style.
+pub fn Theme.face(t: Theme, bold: bool, italic: bool) -> u8 {
+    let style: u8 = (if bold { 1 } else { 0 }) + (if italic { 2 } else { 0 })
+    match t {
+        .Sans => SANS + style
+        .Serif => SERIF + style
+        .Mono => MONO + style
+        .Duo => DUO + style
+        .Quattro => QUATTRO + style
+        .GitHub => if italic { ITALIC + (if bold { 1u8 } else { 0u8 }) } else if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+    }
+}
+
+/// The face for code.
+pub fn Theme.code(t: Theme, bold: bool, italic: bool) -> u8 {
+    match t {
+        .GitHub => ui.FACE_MONO
+        .Duo => t.face(bold, italic)
+        .Sans | .Serif | .Mono | .Quattro => MONO + (if bold { 1u8 } else { 0u8 }) + (if italic { 2u8 } else { 0u8 })
+    }
+}

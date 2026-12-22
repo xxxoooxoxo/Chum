@@ -1,0 +1,62 @@
+namespace chum.flow
+
+priv fn rows_of(text: str, cols: u64, hang: u64) -> Vec<str> {
+    let p = page(text, cols, hang)
+    let out: Vec<str> = []
+    for r in p.rows { out.push("${r.indent}|${text[r.start..r.end]}") }
+    out
+}
+
+test "the grid gives m and w one and a half cells, and CJK and emoji two" {
+    assert chum.grid.span("abc", 0, 3) == 6
+    assert chum.grid.span("mw", 0, 2) == 6
+    assert chum.grid.span("é—", 0, "é—".len()) == 5
+    assert chum.grid.next("日本", 0) == chum.grid.Glyph { end: 3, units: 4, solo: true }
+    let family = "👩‍👧"
+    assert chum.grid.next(family, 0).end == family.len()
+    assert chum.grid.next("e\u{301}x", 0) == chum.grid.Glyph { end: 3, units: 2, solo: true }
+    assert chum.grid.prev(family, family.len()) == 0
+}
+
+test "words wrap, spaces hang, and long words split" {
+    assert rows_of("one two three", 15, 0) == ["0|one two ", "0|three"]
+    assert rows_of("one two", 15, 0) == ["0|one two"]
+    assert rows_of("abcdefgh", 6, 0) == ["0|abc", "0|def", "0|gh"]
+    assert rows_of("", 14, 0) == ["0|"]
+    assert rows_of("a\n\nb\n", 14, 0) == ["0|a", "0|", "0|b", "0|"]
+}
+
+test "heading marks hang in the margin when there is room" {
+    assert rows_of("## Hi", 40, 6) == ["-6|## Hi"]
+    assert rows_of("## Hi", 40, 4) == ["0|## Hi"]
+}
+
+test "wrapped list items line up with their text" {
+    assert rows_of("- one two three", 19, 0) == ["0|- one two ", "4|three"]
+    assert item_mark("- [ ] task") == 6
+    assert item_mark("12. twelve") == 4
+    assert item_mark("-no") == 0
+    assert item_mark("2024 was") == 0
+}
+
+test "fences hold code and headings need a space" {
+    let p = page("```\n# not\n```\n# yes\n#no\n---", 80, 0)
+    assert p.paras[1].block is .Code
+    assert p.paras[3].block is .Heading
+    assert p.paras[4].block is .Body
+    assert p.paras[5].block is .Rule
+}
+
+test "caret positions round trip through rows and x" {
+    let text = "# Title\n\nSome words that will wrap — with mmm and 日本 too.\n- item"
+    let p = page(text, 24, 4)
+    let at: u64 = 0
+    while at <= text.len() {
+        let r = p.row_at(at)
+        assert p.rows[r].start <= at && at <= p.rows[r].end
+        assert p.hit(text, r, p.x_at(text, r, at).to_f32()) == at
+        if at == text.len() { break }
+        at = chum.grid.next(text, at).end
+    }
+    assert p.hit(text, 0, 999.0) == 7
+}

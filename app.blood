@@ -1,0 +1,1465 @@
+/// What the window holds, and what every key, click and timer does to it.
+namespace chum.app
+
+pub const FACE: u8 = 16
+priv const MEASURE: u64 = 128
+/// Room beside the text for a heading's marks, given up in a narrow window.
+priv const MARGIN: f32 = 60.0
+priv const NARROW: f32 = 28.0
+priv const WIDE: f32 = 680.0
+priv const BAR: f32 = 38.0
+priv const FOOT: f32 = 40.0
+pub const WIDTH: f32 = 560.0
+pub const HEIGHT: f32 = 220.0
+priv const MIN_W: f32 = 340.0
+priv const MIN_H: f32 = 170.0
+priv const TOP: f32 = 58.0
+priv const SIZE: f32 = 16.0
+/// The least height that fits the pop-up lists, the find bar, and focus mode's centred line.
+priv const LIST_H: f32 = 460.0
+priv const FIND_H: f32 = 220.0
+priv const FOCUS_H: f32 = 420.0
+/// Rows in the pop-up lists.
+priv const NOTE_ROW: f32 = 48.0
+priv const ACTION_ROW: f32 = 34.0
+/// The most of a list to show at once. It cuts a row short, so it's plain there are more.
+priv const LIST_ROOM: f32 = 326.0
+/// Pointer shapes, as `ui.WindowHost.set_cursor` numbers them.
+priv const CURSOR_ARROW: u32 = 0
+priv const CURSOR_TEXT: u32 = 2
+priv const BLINK_NS: u64 = 530_000_000
+/// How many times the caret blinks after the last key before it rests, lit. An even number.
+priv const BLINKS: u64 = 12
+/// The shortcut that works from any app, Control-Option-J: our id for it, and the key's code.
+pub const SUMMON: u32 = 1
+/// What double-tapped left Shift sends once it has swabbed some text (`mac.m`).
+priv const SWABBED: u32 = 2
+priv const DROPPED: u32 = 3
+priv const THUMBNAIL_READY: u32 = 4
+pub const SUMMON_KEY: u64 = 38
+pub const SUMMON_MODS: u64 = 12
+priv const NOTICE_NS: u64 = 8_000_000_000
+/// How long after a change to look for misspellings, and roughly how many bytes to check at once.
+priv const PROOF_NS: u64 = 300_000_000
+priv const PROOF_BYTES: u64 = 4_000
+/// Choices from the right-click menu; 1 to 5 are the suggested spellings.
+priv const MENU_LEARN: u32 = 10
+priv const MENU_IGNORE: u32 = 11
+priv const MENU_CUT: u32 = 12
+priv const MENU_COPY: u32 = 13
+priv const MENU_PASTE: u32 = 14
+priv const MENU_SPELLING: u32 = 15
+priv const MENU_ATTACH: u32 = 16
+priv const MENU_PREVIEW: u32 = 17
+priv const MENU_REVEAL: u32 = 18
+priv const MENU_FILE_COPY: u32 = 19
+priv const MENU_REMOVE: u32 = 20
+priv const SAVE_NS: u64 = 400_000_000
+/// A spring so short it lands on the next frame, for scrolling that follows the fingers.
+priv const DIRECT: ui.motion.Token = ui.motion.Token {
+    enter: ui.motion.Spring { duration: 0.001, bounce: 0.0 }
+    exit: ui.motion.Spring { duration: 0.001, bounce: 0.0 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Focus { Off, Sentence, Paragraph }
+
+@derive(Copy, Eq, Show)
+priv enum Count { Words, Characters, Minutes }
+
+/// What a drag selects by.
+@derive(Copy, Eq, Show)
+priv enum Drag {
+    None
+    Letter
+    Word { from: chum.edit.Span }
+    Line { from: chum.edit.Span }
+}
+
+/// Where swabbed text goes.
+priv const BUCKET: str = "Bucket.md"
+
+/// The one pop-up that can be open over the note.
+@derive(Copy, Eq, Show)
+pub enum Panel { None, Notes, Actions, Find, Themes }
+
+/// What the window shows: the Markdown, the page it makes, or both side by side.
+@derive(Copy, Eq, Show)
+pub enum Mode { Write, Split, Read }
+
+@derive(Copy, Eq, Show)
+pub enum Cmd {
+    Go { to: chum.edit.Move, extend: bool }
+    Delete { to: chum.edit.Move }
+    Newline
+    Indent
+    Space
+    Copy
+    Cut
+    Paste
+    Attach
+    Preview
+    RevealFile
+    CopyFile
+    RemoveFile
+    SelectAll
+    Undo
+    Redo
+    Bold
+    Italic
+    Strike
+    Code
+    Highlight
+    Link
+    Fence
+    Shape { to: chum.edit.Shape }
+    /// Tick or clear the task on this line.
+    Tick
+    New
+    Today
+    Trash
+    Pin
+    OpenPin { n: u64 }
+    Back
+    Forward
+    Open { panel: Panel }
+    /// Escape: close what's open, then put the note away.
+    Dismiss
+    /// Move up or down in a pop-up list, and take what's there.
+    Pick { down: bool }
+    Choose
+    FindNext
+    FindPrev
+    /// Go to the next misspelling and offer fixes.
+    NextTypo
+    /// Copy the unfinished tasks as a list and tick them.
+    CopyTasks
+    CopyNote
+    CopyPlain
+    ClearDone
+    Focus
+    /// Show the rendered page, or go back to the Markdown.
+    Render
+    /// Put the rendered page beside the Markdown, or in its place.
+    Beside
+    Theme { to: chum.theme.Theme }
+    FullScreen
+    Bigger
+    Smaller
+    ActualSize
+    Save
+    Reveal
+    Sidebar
+    OnTop
+    Fit
+    Spelling
+    Gestures
+    Quit
+}
+
+@derive(Eq)
+pub enum Msg {
+    Run { cmd: Cmd }
+    Type { text: str }
+    Compose { text: str, caret: u64 }
+    Down { x: f32, y: f32, clicks: u32, extend: bool }
+    /// A click with Command, which opens a link on the rendered page.
+    Follow { x: f32, y: f32 }
+    /// A right click, or a click with Control.
+    Menu { x: f32, y: f32 }
+    Drag { x: f32, y: f32 }
+    Release
+    /// The pointer moved, onto the text or off it: bring the title and footer back.
+    Stir { text: bool }
+    Scroll { x: f32, dy: f32 }
+    Blink
+    SaveDue
+    ProofDue
+    Window { info: ui.WindowInfo }
+    /// A click on a row in a pop-up list.
+    ChooseRow { at: u64 }
+    /// A click on a note in the sidebar.
+    OpenNote { path: str }
+    /// The pointer moved onto a row, or the wheel turned over the list.
+    Point { at: u64 }
+    Roll { dy: f32 }
+    /// A click on a pop-up that isn't on anything in it.
+    Nothing
+    /// The pointer left the window.
+    Away
+    Query { text: str }
+    /// The text gained or lost the keyboard.
+    Page { on: bool }
+    Restore
+    NoticeDone
+    /// The shortcut from any app: come forward, or go away if already in front.
+    Summon
+    Swabbed
+    Dropped
+    ThumbnailReady
+    NextCount
+}
+
+/// A line in the footer that goes away by itself. After moving a note to the trash, `undo` holds
+/// where it was and where it went.
+priv struct Notice {
+    text: str
+    until: u64
+    undo: Option<(str, str)> = .None
+}
+
+/// What the text works out to, kept so it's found once per change instead of once per frame.
+priv struct Laid {
+    rev: u64 = 0
+    cols: u64 = 0
+    hang: u64 = 0
+    page: chum.flow.Page = chum.flow.Page {}
+    cards: Vec<Card> = []
+    line: f32 = 0.0
+    /// The word count, which only catches up when the footer can be seen.
+    words: u64 = 0
+    words_rev: u64 = 0
+    /// Where `needle` appears.
+    marks: Vec<chum.edit.Span> = []
+    marks_rev: u64 = 0
+    needle: str = ""
+}
+
+pub struct State {
+    pub host: u64 = 0
+    pub dir: str
+    /// The settings file, or empty to remember nothing.
+    pub prefs: str = ""
+    /// The size the window opens at.
+    first: ui.app.Size = ui.app.Size { w: WIDTH, h: HEIGHT }
+    pub light: bool = true
+    pub calm: bool = false
+    w: f32 = WIDTH
+    h: f32 = HEIGHT
+    /// Whether the keyboard is ours. macOS says so once the window is in front.
+    pub focused: bool = false
+    /// Whether the window is open, rather than closed with the app still running.
+    pub shown: bool = true
+    /// Whether the window stays above other apps.
+    pub on_top: bool = true
+    /// Whether the window grows and shrinks with the note, but never below `tall`. If not, it's
+    /// `tall` whatever the note needs.
+    fit: bool = true
+    tall: f32 = MIN_H
+    /// The most it may grow to on this screen, and the height last asked for.
+    max_h: f32 = 10_000.0
+    asked: f32 = 0.0
+    /// Whether macOS is giving us the heights we ask for.
+    managed: bool = false
+    /// Whether the pointer is over the window, and whether its buttons are showing.
+    over: bool = false
+    lights: bool = true
+    /// Whether double-tapped Shift is wanted, and whether macOS is letting us see it.
+    pub gestures: bool = false
+    watching: bool = false
+    quit: bool = false
+    /// Whether typing goes to the text, rather than a pop-up's field.
+    page_on: bool = true
+    notes: Vec<chum.library.Note> = []
+    /// Goes up when `notes` may have changed.
+    listed: u64 = 0
+    pub sidebar: bool = false
+    /// Whether the sidebar still has to open or close, once this turn is over.
+    side_due: bool = false
+    /// Whether it slides, and how much wider the window got to fit it.
+    side_slides: bool = false
+    side_room: f32 = SIDE
+    /// Whether the window just got wider, which the next frame has to be told.
+    grown: bool = false
+    /// The file names of pinned notes, in order.
+    pins: Vec<str> = []
+    /// Notes visited before this one, and the ones gone back from.
+    past: Vec<str> = []
+    ahead: Vec<str> = []
+    panel: Panel = .None
+    /// What's typed in the open pop-up, and the row it would take.
+    query: str = ""
+    pick: u64 = 0
+    /// How far its list is scrolled, and whether the next change eases.
+    roll: f32 = 0.0
+    roll_glide: bool = false
+    /// The notes the pop-up lists: pinned ones first, then the newest.
+    rows: Vec<chum.library.Note> = []
+    /// The words highlighted in the text.
+    needle: str = ""
+    notice: Option<Notice> = .None
+    pub spelling: bool = true
+    /// Misspelled words, as of `proofed`.
+    typos: Vec<chum.edit.Span> = []
+    /// What hasn't been checked since it changed.
+    unproofed: Option<chum.edit.Span> = .None
+    proofed: u64 = 0
+    proof_at: u64 = 0
+    /// The open note's file, which may not exist yet.
+    path: str = ""
+    buf: chum.edit.Buffer = chum.edit.Buffer.new("")
+    laid: Laid = Laid {}
+    files: Map<str, FileInfo> = Map.new()
+    /// Goes up when `files` changes.
+    files_rev: u64 = 0
+    reset_files: bool = false
+    pub mode: Mode = .Write
+    /// Whether the preview opens beside the Markdown.
+    beside: bool = false
+    pub theme: chum.theme.Theme = .Sans
+    /// Whether a split window's caret is on the rendered page.
+    inside: bool = false
+    leaf: Leaf = Leaf {}
+    /// How far the rendered page is scrolled.
+    read: f32 = 0.0
+    follow: Follow = .None
+    /// The width to go back to when the split closes, or 0.
+    narrow: f32 = 0.0
+    /// Whether the window fills the screen, and how wide it is when it doesn't.
+    full: bool = false
+    own_w: f32 = WIDTH
+    compose: str = ""
+    compose_at: u64 = 0
+    size: f32 = SIZE
+    pub focus: Focus = .Off
+    /// The last focus mode used, so its dimming can fade out.
+    shape: Focus = .Sentence
+    count: Count = .Words
+    scroll: f32 = 0.0
+    /// Whether the next change to `scroll` eases into place or jumps.
+    glide: bool = false
+    drag: Drag = .None
+    chrome: bool = true
+    over_text: bool = false
+    caret_on: bool = true
+    blinks: u64 = 0
+    pub blink_at: u64 = 0
+    pub save_at: Option<u64> = .None
+    error: str = ""
+}
+
+/// Where things sit in a page `w` by `h` points.
+@derive(Copy)
+priv struct Geo {
+    h: f32
+    left: f32
+    unit: f32
+    line: f32
+    cols: u64
+    hang: u64
+}
+
+priv fn geo(w: f32, h: f32, size: f32) -> Geo {
+    let unit = size * chum.grid.EM
+    let margin = if w >= WIDE { MARGIN } else { NARROW }
+    let room = ((w - margin * 2.0) / unit).to_u64()
+    let cols = std.num.clamp(room, 24, MEASURE)
+    let left = std.f32.round(std.f32.max(16.0, (w - cols.to_f32() * unit) / 2.0))
+    Geo { h, left, unit, line: std.f32.round(size * 1.65), cols, hang: ((left - 14.0) / unit).to_u64() }
+}
+
+/// How tall the window is, or is about to be.
+fn State.view_h(s: State) -> f32 { if s.managed { s.want_h() } else { s.h } }
+
+fn State.metrics(s: State) -> Geo { geo(panes(s.mode, s.page_w()).source, s.view_h(), s.size) }
+
+/// How tall the window has to be to show everything in it, as far as the screen allows.
+fn State.need_h(s: State) -> f32 {
+    let line = std.f32.round(s.size * 1.65)
+    let tall: f32 = if s.mode is .Read { 0.0 } else { row_y(s.laid.cards, line, s.laid.page.rows.len()) }
+    if !(s.mode is .Write) { tall = std.f32.max(tall, s.leaf.rows.tall) }
+    let h = std.f32.max(std.f32.max(MIN_H, s.side_h()), TOP + tall + line + FOOT)
+    if !(s.focus is .Off) && !(s.mode is .Read) { h = std.f32.max(h, FOCUS_H) }
+    std.f32.min(h, s.max_h)
+}
+
+/// How tall the window should be. A height someone chose always stands; pop-ups borrow more.
+fn State.want_h(s: State) -> f32 {
+    let h = if s.fit { std.f32.max(s.need_h(), s.tall) } else { s.tall }
+    let list = match s.panel { .Notes | .Actions | .Themes => LIST_H, .Find => FIND_H, .None => MIN_H }
+    std.f32.max(h, std.f32.min(list, s.max_h))
+}
+
+/// Takes a height someone gave the window. With the whole note in view, it still grows when the
+/// note needs more. Shorter than that, they'd rather scroll, so it stays put.
+fn State.choose_height(mut s: State, h: f32) {
+    s.fit = h > s.need_h() - 1.0
+    s.tall = std.f32.max(MIN_H, h)
+    s.asked = s.tall
+}
+
+/// Whether the window is only as tall as the note.
+fn State.hugs(s: State) -> bool { s.fit && s.tall <= MIN_H }
+
+/// Brings `laid` up to date with the text, the window and the search.
+fn State.lay(mut s: State) {
+    let g = s.metrics()
+    let rev = s.buf.rev
+    if s.laid.rev != rev || s.laid.cols != g.cols || s.laid.hang != g.hang || s.laid.line != g.line {
+        if s.laid.rev > 0 && s.laid.rev + 1 == rev && s.laid.cols == g.cols && s.laid.hang == g.hang {
+            let c = s.buf.last
+            s.laid.page.change(s.buf.text, g.cols, g.hang, c.at, c.cut, c.add)
+        } else {
+            s.laid.page = chum.flow.page(s.buf.text, g.cols, g.hang)
+        }
+        s.laid.rev = rev
+        s.laid.cols = g.cols
+        s.laid.hang = g.hang
+        s.laid.line = g.line
+        s.laid.cards = layout_cards(s, s.buf.text, s.laid.page, g)
+    }
+    if s.chrome && s.laid.words_rev != rev {
+        s.laid.words = writing_count(s.buf.text, s.laid.page, chum.edit.Span { lo: 0, hi: s.buf.text.len() }, false)
+        s.laid.words_rev = rev
+    }
+    if s.spelling && s.proofed != rev {
+        let c = s.buf.last
+        if s.proofed > 0 && s.proofed + 1 == rev {
+            chum.proof.shift(mut s.typos, c)
+            let lo = c.at
+            let hi = c.at + c.add
+            if s.unproofed is .Some(u) {
+                // Keep what was already waiting, moved along by this edit.
+                lo = std.num.min(lo, u.lo)
+                hi = std.num.max(hi, if u.hi > c.at + c.cut { u.hi + c.add - c.cut } else { hi })
+            }
+            s.unproofed = .Some(chum.edit.Span { lo, hi })
+        } else {
+            s.typos = []
+            s.unproofed = .Some(chum.edit.Span { lo: 0, hi: s.buf.text.len() })
+        }
+        s.proofed = rev
+    }
+    if s.laid.marks_rev != rev || s.laid.needle != s.needle {
+        s.laid.marks = file_matches(s.buf.text, s.laid.page, s.needle)
+        s.laid.marks_rev = rev
+        s.laid.needle = s.needle.clone()
+    }
+}
+
+// Input
+
+/// The command for a key, or none if the key isn't ours.
+pub fn command(key: ui.KeyIn, m: ui.Mods) -> Option<Cmd> {
+    let extend = m.shift
+    match key {
+        .Left => .Some(.Go { to: if m.cmd { .RowStart } else if m.opt { .WordLeft } else { .Left }, extend })
+        .Right => .Some(.Go { to: if m.cmd { .RowEnd } else if m.opt { .WordRight } else { .Right }, extend })
+        .Up => .Some(.Go { to: if m.cmd { .Top } else { .Up }, extend })
+        .Down => .Some(.Go { to: if m.cmd { .Bottom } else { .Down }, extend })
+        .Home => .Some(.Go { to: .Top, extend })
+        .End => .Some(.Go { to: .Bottom, extend })
+        .PageUp => .Some(.Go { to: .PageUp, extend })
+        .PageDown => .Some(.Go { to: .PageDown, extend })
+        .Backspace if m.cmd && m.shift => .Some(.Trash)
+        .Backspace => .Some(.Delete { to: if m.cmd { .RowStart } else if m.opt { .WordLeft } else { .Left } })
+        .Delete => .Some(.Delete { to: if m.opt { .WordRight } else { .Right } })
+        .Enter if m.cmd => .Some(.Tick)
+        .Enter => .Some(.Newline)
+        .Tab => .Some(.Indent)
+        .Escape => .Some(.Dismiss)
+        .Space if !m.cmd && !m.ctrl => .Some(.Space)
+        .Char { ch } if m.cmd && m.shift && !m.ctrl && !m.opt => match ch {
+            '7' => .Some(.Shape { to: .Ordered })
+            '8' => .Some(.Shape { to: .Bullet })
+            '9' => .Some(.Shape { to: .Task })
+            'b' => .Some(.Shape { to: .Quote })
+            'c' => .Some(.CopyTasks)
+            'g' => .Some(.FindPrev)
+            'h' => .Some(.Highlight)
+            'a' => .Some(.Attach)
+            'p' => .Some(.Pin)
+            'r' => .Some(.Beside)
+            's' => .Some(.Strike)
+            'z' => .Some(.Redo)
+            '=' => .Some(.Bigger)
+            _ => .None
+        }
+        .Char { ch } if m.cmd && m.opt && !m.ctrl && !m.shift => match ch {
+            '1' => .Some(.Shape { to: .Heading { level: 1 } })
+            '2' => .Some(.Shape { to: .Heading { level: 2 } })
+            '3' => .Some(.Shape { to: .Heading { level: 3 } })
+            'c' => .Some(.Fence)
+            _ => .None
+        }
+        .Char { ch } if m.cmd && !m.ctrl && !m.opt => match ch {
+            'a' => .Some(.SelectAll)
+            'b' => .Some(.Bold)
+            'c' => .Some(.Copy)
+            'd' => .Some(.Focus)
+            'e' => .Some(.Code)
+            'f' => .Some(.Open { panel: .Find })
+            'g' => .Some(.FindNext)
+            'i' => .Some(.Italic)
+            'k' => .Some(.Open { panel: .Actions })
+            'l' => .Some(.Link)
+            'n' => .Some(.New)
+            'p' => .Some(.Open { panel: .Notes })
+            'r' => .Some(.Render)
+            's' => .Some(.Save)
+            't' => .Some(.Today)
+            'v' => .Some(.Paste)
+            'x' => .Some(.Cut)
+            'z' => .Some(.Undo)
+            ';' => .Some(.NextTypo)
+            '[' => .Some(.Back)
+            ']' => .Some(.Forward)
+            '=' => .Some(.Bigger)
+            '-' => .Some(.Smaller)
+            '0' => .Some(.ActualSize)
+            _ => if ch >= '1' && ch <= '9' { .Some(.OpenPin { n: (ch - '1').to_u64() }) } else { .None }
+        }
+        .Char { ch: 'f' } if m.ctrl && m.cmd && !m.opt && !m.shift => .Some(.FullScreen)
+        .Char { ch: 's' } if m.ctrl && m.cmd && !m.opt && !m.shift => .Some(.Sidebar)
+        .Char { ch } if m.ctrl && !m.cmd && !m.opt => match ch {
+            'a' => .Some(.Go { to: .RowStart, extend })
+            'e' => .Some(.Go { to: .RowEnd, extend })
+            'k' => .Some(.Delete { to: .RowEnd })
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn respond(s: State, e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, .. } if (button is .Right || e.mods.ctrl) && e.y >= BAR && e.y < s.h - FOOT => .Send(.Menu { x: e.x, y: e.y })
+        .Down { button, .. } if button is .Left && e.y >= BAR && e.mods.cmd && s.on_leaf(e.x) => .Send(.Follow { x: e.x, y: e.y })
+        .Down { button, clicks } if button is .Left && e.y >= BAR => .Send(.Down { x: e.x, y: e.y, clicks, extend: e.mods.shift })
+        .Move => {
+            if !(s.drag is .None) { return .Send(.Drag { x: e.x, y: e.y }) }
+            let text = e.y >= BAR && e.y < s.h - FOOT && s.card_under(e.x, e.y) is .None
+            if s.chrome && s.over && text == s.over_text { .Pass } else { .Send(.Stir { text }) }
+        }
+        .Leave => if s.over { .Send(.Away) } else { .Pass }
+        .Up { .. } | .Cancel => if s.drag is .None { .Pass } else { .Send(.Release) }
+        .Wheel { dy, .. } => .Send(.Scroll { x: e.x, dy })
+        .Key { key, .. } => match command(key, e.mods) { .Some(cmd) => .Send(.Run { cmd }), .None => .Pass }
+        .Text { text } => .Send(.Type { text: text.clone() })
+        .Focus => .Send(.Page { on: true })
+        .Blur => .Send(.Page { on: false })
+        .Composing { text, caret } => .Send(.Compose { text: text.clone(), caret })
+        _ => .Pass
+    }
+}
+
+// Update
+
+fn State.limits(s: State, g: Geo, rows: u64) -> (f32, f32) {
+    let tall = TOP + row_y(s.laid.cards, g.line, rows)
+    let max = if tall + FOOT + g.line <= g.h { 0.0 } else { tall - g.h * 0.5 }
+    if s.focus is .Off { (0.0, max) } else { (TOP - g.h * 0.45, std.f32.max(max, tall - g.h * 0.45)) }
+}
+
+/// Scrolls so the caret's row is comfortable: centred in focus mode, otherwise just in view.
+fn State.reveal(mut s: State, ease: bool) {
+    // The rendered page is only up to date once this turn is over, so it scrolls then.
+    if !(s.mode is .Write) { s.follow = .Caret { ease } }
+    if s.rendered() { return }
+    s.lay()
+    let g = s.metrics()
+    let row = s.laid.page.row_at(s.buf.at)
+    let y = TOP + row_y(s.laid.cards, g.line, row)
+    let height = row_y(s.laid.cards, g.line, row + 1) - (y - TOP)
+    let to = s.scroll
+    if !(s.focus is .Off) {
+        to = y + height * 0.5 - g.h * 0.45
+    } else if y - s.scroll < BAR + g.line {
+        to = y - BAR - g.line
+    } else if y + height - s.scroll > g.h - FOOT - g.line {
+        to = std.f32.min(y - BAR, y + height + g.line + FOOT - g.h)
+    }
+    let (lo, hi) = s.limits(g, s.laid.page.rows.len())
+    to = std.f32.round(std.f32.max(lo, std.f32.min(hi, to)))
+    if to != s.scroll { s.glide = ease; s.scroll = to }
+}
+
+priv fn State.refresh(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    s.notes = chum.library.list(s.dir, s.notes) catch { std.sys.IoError { .. } => [] }
+    s.refilter()
+}
+
+/// Works out what the notes pop-up lists.
+priv fn State.refilter(mut s: State) {
+    s.listed += 1
+    if !(s.panel is .Notes) { return }
+    s.rows = s.in_order(chum.library.search(s.notes, s.query))
+    s.pick = std.num.min(s.pick, s.rows.len().saturating_sub(1))
+}
+
+/// The notes with the pinned ones first.
+fn State.in_order(s: State, notes: [chum.library.Note]) -> Vec<chum.library.Note> {
+    let out: Vec<chum.library.Note> = []
+    for p in s.pins { for n in notes { if s.name_of(n.path) == p { out.push(n.clone()) } } }
+    for n in notes { if !s.is_pinned(n.path) { out.push(n.clone()) } }
+    out
+}
+
+/// The keys that open a pinned note, or nothing for any other.
+fn State.pin_key(s: State, path: str) -> str {
+    for i in 0..std.num.min(s.pins.len(), 9) { if s.pins[i] == s.name_of(path) { return "⌘${i + 1}" } }
+    ""
+}
+
+/// A note's file name, which is how pins remember it.
+fn State.name_of(s: State, path: str) -> str {
+    let from = std.num.min(s.dir.len() + 1, path.len())
+    path[from..].clone()
+}
+
+fn State.is_pinned(s: State, path: str) -> bool { s.pins.contains(s.name_of(path)) }
+
+fn State.tell(mut s: State, text: str) needs { ui.WindowHost } {
+    s.chrome = true
+    s.notice = .Some(Notice { text: text.clone(), until: ui.WindowHost.now_ns() + NOTICE_NS / 2 })
+}
+
+/// Selects the match after the caret, or before it if `back`.
+priv fn State.seek(mut s: State, back: bool) {
+    s.lay()
+    if chum.find.step(s.laid.marks, s.buf.selection(), back) is .Some(m) {
+        s.select_match(m)
+        s.reveal(true)
+    }
+}
+
+/// Selects the first match in the note.
+priv fn State.seek_first(mut s: State) {
+    s.lay()
+    if !s.laid.marks.is_empty() {
+        let m = s.laid.marks[0]
+        s.select_match(m)
+        s.reveal(false)
+    }
+}
+
+priv fn State.open_panel(mut s: State, panel: Panel) {
+    // The same key closes it again.
+    let to = if s.panel == panel && !(panel is .Find) { Panel.None } else { panel }
+    s.panel = to
+    s.query = if to is .Find { s.needle.clone() } else { "" }
+    s.pick = if to is .Themes { s.theme.index() } else { 0 }
+    s.roll = 0.0
+    s.roll_glide = false
+    s.chrome = true
+    s.refilter()
+    // Return straight away goes to the note before this one.
+    if to is .Notes && s.rows.len() > 1 && s.rows[0].path == s.path { s.pick = 1 }
+}
+
+fn State.close_panel(mut s: State) {
+    if s.panel is .Find { s.needle = "" }
+    s.panel = .None
+    s.query = ""
+}
+
+priv fn State.pick_count(s: State) -> u64 {
+    match s.panel { .Notes => s.rows.len(), .Actions | .Themes => actions(s).len(), .Find | .None => 0 }
+}
+
+/// How tall a row of the open pop-up is, and how much of its list shows.
+priv fn list_size(s: State, n: u64) -> (f32, f32) {
+    let row = if s.panel is .Notes { NOTE_ROW } else { ACTION_ROW }
+    (row, std.f32.min(LIST_ROOM, n.to_f32() * row))
+}
+
+/// Scrolls the list just enough to show the picked row.
+priv fn State.show_pick(mut s: State) {
+    let n = s.pick_count()
+    let (row, tall) = list_size(s, n)
+    let top = s.pick.to_f32() * row
+    s.roll_glide = true
+    s.roll = std.f32.max(top + row - tall, std.f32.min(top, s.roll))
+    s.roll = std.f32.max(0.0, std.f32.min(n.to_f32() * row - tall, s.roll))
+}
+
+/// Takes the picked row of the open pop-up.
+priv fn State.choose_row(mut s: State) needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
+    if s.panel is .Find { s.seek(false); return }
+    if s.panel is .Actions | .Themes {
+        let list = actions(s)
+        if s.pick >= list.len() { return }
+        let cmd = list[s.pick].cmd
+        s.close_panel()
+        s.run(cmd)
+        return
+    }
+    let query = s.query.clone()
+    if s.pick < s.rows.len() {
+        let path = s.rows[s.pick].path.clone()
+        s.close_panel()
+        s.needle = query
+        s.visit(path)
+        s.seek_first()
+        return
+    }
+    // Nothing matches, so what was typed becomes a new note's title.
+    if query.trim().is_empty() { return }
+    s.close_panel()
+    s.new_note()
+    s.buf.paste("# ${query.trim()}\n\n")
+    s.touched()
+}
+
+/// Writes the open note if it has unsaved changes. A new note with no text never becomes a file.
+pub fn State.save(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    if s.save_at is .None { return }
+    s.save_at = .None
+    let exists = std.sys.Fs.exists(s.path) ?? false
+    if !exists && s.buf.text.trim().is_empty() { return }
+    s.error = ""
+    let done = try chum.library.save(s.dir, s.path, s.buf.text)
+    if done is .Err(_) {
+        // The text is still in the window, and the next edit tries again.
+        s.error = "Can’t save to ${s.dir}"
+        return
+    }
+    let listed = try chum.library.put_first(mut s.notes, s.path, s.buf.text)
+    if listed is .Err(_) { s.refresh() } else { s.refilter() }
+}
+
+priv fn State.load(mut s: State, path: str, move text: str) {
+    s.path = path.clone()
+    s.buf = chum.edit.Buffer.new(chum.edit.plain(text))
+    s.laid = Laid {}
+    s.reset_files = true
+    s.proofed = 0
+    s.proof_at = 0
+    s.compose = ""
+    s.glide = false
+    s.lay()
+    // Show the top of the note; the caret waits at the end, and typing goes to it.
+    s.scroll = 0.0
+    s.read = 0.0
+    if !(s.focus is .Off) && !s.rendered() { s.reveal(false) }
+}
+
+priv fn State.new_note(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    s.save()
+    s.leave()
+    s.needle = ""
+    s.load(chum.library.fresh_path(s.dir), "")
+}
+
+priv fn State.open_note(mut s: State, path: str) needs { std.sys.Fs, std.sys.Clock } {
+    if path == s.path { return }
+    s.save()
+    let found: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = found else {
+        s.error = "Can’t open that note"
+        s.refresh()
+        return
+    }
+    s.load(path, move text)
+}
+
+/// Remembers the open note as one to go back to.
+priv fn State.leave(mut s: State) {
+    if s.path.is_empty() || s.buf.text.trim().is_empty() { return }
+    s.past.push(s.path.clone())
+    s.ahead = []
+}
+
+/// Opens a note someone chose, as opposed to going back to it.
+priv fn State.visit(mut s: State, path: str) needs { std.sys.Fs, std.sys.Clock } {
+    if path == s.path { return }
+    s.leave()
+    s.open_note(path)
+}
+
+/// Goes to the last note visited, or forward again. Skips notes that have since gone.
+priv fn State.travel(mut s: State, back: bool) needs { std.sys.Fs, std.sys.Clock } {
+    loop {
+        let next = if back { (try s.past.pop()).ok() } else { (try s.ahead.pop()).ok() }
+        let .Some(path) = next else { return }
+        if path == s.path || !(std.sys.Fs.exists(path) ?? false) { continue }
+        let here = s.path.clone()
+        if back { s.ahead.push(here) } else { s.past.push(here) }
+        s.needle = ""
+        s.open_note(path)
+        return
+    }
+}
+
+/// Opens today's note, starting it with the date if there isn't one.
+priv fn State.today(mut s: State) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+    let (name, title) = chum.library.today()
+    let path = std.path.join(s.dir, name)
+    if std.sys.Fs.exists(path) ?? false { s.visit(path); return }
+    if path == s.path { return }
+    s.new_note()
+    s.path = path
+    s.buf.paste("# $title\n\n")
+    s.touched()
+}
+
+/// Adds what was swabbed to the Bucket as a task, without leaving the open note.
+priv fn State.take_swab(mut s: State) needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
+    let words = provide { std.mem.Arena } {
+        let empty: [u8] = std.slice.new<u8>(0, 0)
+        let n = chum.Mac.swabbed(mut empty)
+        let out: [u8] = std.slice.new<u8>(n, 0)
+        std.text.from_utf8_lossy(out[0..chum.Mac.swabbed(mut out)])
+    }
+    s.add_to_bucket(words)
+}
+
+fn State.add_to_bucket(mut s: State, words: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+    if words.trim().is_empty() { return }
+    let path = std.path.join(s.dir, BUCKET)
+    if s.path == path {
+        s.buf.rewrite(chum.tasks.add(s.buf.text, words))
+        s.touched()
+        s.save()
+    } else {
+        let old: Option<str> = try std.sys.Fs.read_text(path)
+        // A new Bucket starts out pinned.
+        if old is .None && !s.pins.contains(BUCKET) { s.pins.push(BUCKET.clone()) }
+        let text = chum.tasks.add(old ?? "", words)
+        let saved = try chum.library.save(s.dir, path, text)
+        if saved is .Err(_) { s.error = "Can’t save to ${s.dir}"; return }
+        let listed = try chum.library.put_first(mut s.notes, path, text)
+        if listed is .Err(_) { s.refresh() } else { s.refilter() }
+    }
+    s.tell("Swabbed into the Bucket")
+}
+
+/// Opens the newest note, or a blank one in an empty folder.
+pub fn State.start(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    s.refresh()
+    if s.notes.is_empty() { s.new_note(); return }
+    let path = s.notes[0].path.clone()
+    s.open_note(path)
+}
+
+priv fn State.trash_note(mut s: State) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+    s.save()
+    s.chrome = true
+    let name = s.name_of(s.path)
+    if std.sys.Fs.exists(s.path) ?? false {
+        let moved = try chum.library.trash(s.dir, s.path)
+        let .Ok(to) = moved else {
+            s.error = "Can’t move that note to the trash"
+            return
+        }
+        s.notice = .Some(Notice { text: "Moved to Trash", until: ui.WindowHost.now_ns() + NOTICE_NS, undo: .Some((s.path.clone(), to.clone())) })
+    }
+    s.pins.retain { p => p != name }
+    s.path = ""
+    s.start()
+}
+
+/// Puts the last trashed note back and opens it.
+fn State.restore(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(n) = s.notice else { return }
+    let .Some(u) = n.undo else { return }
+    let from = u.0.clone()
+    let to = u.1.clone()
+    s.notice = .None
+    s.save()
+    let moved = try std.sys.Fs.rename(to, from)
+    if moved is .Err(_) { s.error = "Can’t put that note back"; return }
+    s.refresh()
+    s.visit(from)
+}
+
+/// Remembers the window's size, the text size, and what's showing.
+pub fn State.remember(s: State) needs { std.sys.Fs } {
+    if s.prefs.is_empty() { return }
+    // A lost preference isn't worth interrupting anyone's writing.
+    let _ = try chum.settings.write(s.prefs, chum.settings.Settings {
+        layout: chum.settings.LAYOUT, width: (if s.narrow > 0.0 { s.narrow + s.side_w() } else if s.full { s.own_w } else { s.w }).to_u64(), height: s.tall.to_u64(), text_size: s.size.to_u64()
+        focus: match s.focus { .Off => 0, .Sentence => 1, .Paragraph => 2 }
+        spelling: s.spelling, on_top: s.on_top, fit: s.fit, gestures: s.gestures, pins: s.pins.clone()
+        mode: match s.mode { .Write => 0, .Split => 1, .Read => 2 }, beside: s.beside, theme: s.theme.index(), sidebar: s.sidebar, floor: if s.fit { s.tall.to_u64() } else { 0 }
+    })
+}
+
+/// Restores what `remember` saved. Call it before opening a note.
+pub fn State.recall(mut s: State) needs { std.sys.Fs } {
+    let .Some(p) = chum.settings.read(s.prefs) else { return }
+    s.sidebar = p.sidebar
+    if p.layout == chum.settings.LAYOUT {
+        s.w = std.num.clamp(p.width, (MIN_W + s.side_w()).to_u64(), 1600).to_f32()
+        // A window that fits the note has a least height only if someone chose one.
+        s.tall = std.num.clamp(if p.fit { p.floor } else { p.height }, MIN_H.to_u64(), 4000).to_f32()
+        s.size = std.num.clamp(p.text_size, 12, 32).to_f32()
+    }
+    s.focus = if p.focus == 1 { .Sentence } else if p.focus == 2 { .Paragraph } else { .Off }
+    if !(s.focus is .Off) { s.shape = s.focus }
+    s.spelling = p.spelling
+    s.on_top = p.on_top
+    s.fit = p.fit
+    s.gestures = p.gestures
+    s.pins = p.pins.clone()
+    s.mode = if p.mode == 1 { .Split } else if p.mode == 2 { .Read } else { .Write }
+    s.beside = p.beside
+    if p.theme < chum.theme.ALL.len() { s.theme = chum.theme.ALL[p.theme] }
+    if s.mode is .Split && s.page_w() < SPLIT_W { s.narrow = s.page_w(); s.w = SPLIT_W + s.side_w() }
+}
+
+/// The size to open the window at. Call it once the first note is open.
+pub fn State.measure(mut s: State) needs { ui.WindowHost } {
+    s.typeset()
+    s.h = s.want_h()
+    s.first = ui.app.Size { w: s.w, h: s.h }
+}
+
+/// Picks up a change another app made to the open note, unless there are edits here to keep.
+priv fn State.reload(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    s.refresh()
+    if !(s.save_at is .None) { return }
+    let found: Option<str> = try std.sys.Fs.read_text(s.path)
+    let .Some(text) = found else { return }
+    if chum.edit.plain(text) == s.buf.text { return }
+    let path = s.path.clone()
+    let at = s.buf.at
+    s.load(path, move text)
+    if at <= s.buf.text.len() && s.buf.text.is_char_boundary(at) { s.buf.place(at, false) }
+    s.reveal(false)
+}
+
+fn State.run(mut s: State, cmd: Cmd) needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
+    let before = s.buf.rev
+    match cmd {
+        .Go { to, extend } => if s.rendered() { s.go_leaf(to, extend) } else {
+            let g = s.metrics()
+            let rows = std.num.max(((g.h - BAR - FOOT) / g.line).to_u64(), 2) - 1
+            s.buf.go(s.laid.page, to, extend, rows)
+        }
+        .Delete { to } => if s.rendered() { s.delete_leaf(to) } else { s.buf.delete(s.laid.page, to) }
+        .Newline => if s.selected_card() is .Some(_) { s.file_command(1); return } else if s.rendered() { s.newline_leaf() } else { s.buf.newline() }
+        .Indent => s.buf.write(s.laid.page, "\t", true)
+        .Space => if s.selected_card() is .Some(_) { s.file_command(1); return } else { s.buf.write(s.laid.page, " ", true) }
+        .Copy => if s.buf.has_selection() { let _ = ui.engine.host_clipboard_write(s.host, s.buf.selected()) } else { s.copy_line() }
+        .Cut => if s.buf.has_selection() {
+            // Nothing is removed unless the clipboard took it.
+            if ui.engine.host_clipboard_write(s.host, s.buf.selected()) { let _ = s.buf.cut() }
+        }
+        .Paste => {
+            if s.collect(1) { return }
+            if ui.engine.host_clipboard_read(s.host) is .Some(text) { s.buf.write(s.laid.page, chum.edit.plain(text), false) }
+        }
+        .Attach => { s.save(); let _ = s.collect(0); return }
+        .Preview => { s.file_command(1); return }
+        .RevealFile => { s.file_command(2); return }
+        .CopyFile => { s.file_command(3); return }
+        .RemoveFile => {
+            if s.selected_card() is .None { return }
+            s.buf.delete(s.laid.page, .Left)
+        }
+        .SelectAll => { s.buf.select_all(); return }
+        .Undo => s.buf.undo_last()
+        .Redo => s.buf.redo_last()
+        .Bold => s.buf.toggle_mark("**")
+        .Italic => s.buf.toggle_mark("*")
+        .Strike => s.buf.toggle_mark("~~")
+        .Code => s.buf.toggle_mark("`")
+        .Highlight => s.buf.toggle_mark("==")
+        .Link => {
+            // An address on the clipboard is what the link is for.
+            let url = (ui.engine.host_clipboard_read(s.host) ?? "").trim().clone()
+            s.buf.link(if url.starts_with("http") && !url.contains(" ") && !url.contains("\n") { url } else { "" })
+        }
+        .Fence => s.buf.fence()
+        .Shape { to } => s.buf.shape(to)
+        .Tick => {
+            // Anywhere in a task counts, including lines indented under it.
+            let found = chum.tasks.list(s.buf.text, chum.edit.Span { lo: s.buf.at, hi: s.buf.at })
+            if found.is_empty() { return }
+            s.buf.toggle_box(found[0].box)
+        }
+        .New => { s.new_note(); return }
+        .Today => { s.today(); return }
+        .Pin => {
+            let name = s.name_of(s.path)
+            let on = !s.is_pinned(s.path)
+            if on { s.pins.push(name) } else { s.pins.retain { p => p != name } }
+            s.remember()
+            s.tell(if on { "Pinned" } else { "Unpinned" })
+            return
+        }
+        .OpenPin { n } => {
+            if n < s.pins.len() { let path = std.path.join(s.dir, s.pins[n]); s.needle = ""; s.visit(path) }
+            return
+        }
+        .Back => { s.travel(true); return }
+        .Forward => { s.travel(false); return }
+        .Trash => { s.trash_note(); return }
+        .Open { panel } => { s.open_panel(panel); return }
+        .Dismiss => {
+            if !(s.panel is .None) { s.close_panel() } else if !s.needle.is_empty() { s.needle = "" } else { s.put_away() }
+            return
+        }
+        .Pick { down } => {
+            let n = s.pick_count()
+            if n > 0 { s.pick = if down { (s.pick + 1) % n } else { (s.pick + n - 1) % n }; s.show_pick() }
+            return
+        }
+        .Choose => { s.choose_row(); return }
+        .CopyTasks => {
+            let all = chum.edit.Span { lo: 0, hi: s.buf.text.len() }
+            let (list, ticked, n) = chum.tasks.take(s.buf.text, if s.buf.has_selection() { s.buf.selection() } else { all })
+            if n == 0 { s.tell("No open tasks here"); return }
+            // Only tick what the clipboard took.
+            if !ui.engine.host_clipboard_write(s.host, list) { return }
+            s.buf.rewrite(ticked)
+            s.touched()
+            s.tell(if n == 1 { "Copied 1 task" } else { "Copied $n tasks" })
+            return
+        }
+        .CopyNote => { if ui.engine.host_clipboard_write(s.host, s.buf.text) { s.tell("Copied as Markdown") }; return }
+        .CopyPlain => { if ui.engine.host_clipboard_write(s.host, chum.md.plain(s.buf.text)) { s.tell("Copied as plain text") }; return }
+        .ClearDone => {
+            let (left, n) = chum.tasks.clear_done(s.buf.text)
+            if n == 0 { s.tell("No finished tasks here"); return }
+            s.buf.rewrite(left)
+            s.touched()
+            s.tell(if n == 1 { "Cleared 1 task" } else { "Cleared $n tasks" })
+            return
+        }
+        .Reveal => { s.save(); chum.Mac.reveal(s.path); return }
+        // The window changes size between turns, so that one frame has both.
+        .Sidebar => { s.side_due = true; return }
+        .OnTop => { s.on_top = !s.on_top; chum.Mac.float(if s.on_top { 1 } else { 0 }); s.remember(); return }
+        .Fit => {
+            s.tall = if s.hugs() { s.h } else { MIN_H }
+            s.fit = s.tall <= MIN_H
+            s.remember()
+            s.reveal(false)
+            return
+        }
+        .Spelling => { choose(mut s, MENU_SPELLING, ""); return }
+        .Gestures => {
+            s.gestures = !s.gestures
+            s.watching = chum.Mac.gestures(if s.gestures { 1 } else { 0 }) == 1
+            // macOS shows its own dialog, and only because this was asked for.
+            if s.gestures && chum.Mac.trusted() == 0 { chum.Mac.ask_trust() }
+            s.remember()
+            return
+        }
+        .Quit => { s.save(); s.quit = true; return }
+        .Focus => {
+            s.focus = match s.focus { .Off => .Sentence, .Sentence => .Paragraph, .Paragraph => .Off }
+            if !(s.focus is .Off) { s.shape = s.focus }
+            s.chrome = true
+            s.reveal(true)
+            return
+        }
+        .Render => { s.show(if !(s.mode is .Write) { .Write } else if s.beside { .Split } else { .Read }); return }
+        .Beside => { s.show(if s.mode is .Split { .Read } else { .Split }); return }
+        .Theme { to } => {
+            s.hold()
+            s.theme = to
+            if s.mode is .Write { s.show(if s.beside { .Split } else { .Read }) } else { s.remember() }
+            return
+        }
+        .FullScreen => { chum.Mac.toggle_full_screen(); return }
+        .Bigger => { s.size = std.f32.min(s.size + 2.0, 32.0); s.reveal(false); return }
+        .Smaller => { s.size = std.f32.max(s.size - 2.0, 12.0); s.reveal(false); return }
+        .ActualSize => { s.size = SIZE; s.reveal(false); return }
+        .Save => { s.save(); return }
+        .FindNext => { s.seek(false); return }
+        .FindPrev => { s.seek(true); return }
+        .NextTypo => { s.next_typo(); return }
+    }
+    if s.buf.rev != before { s.touched() }
+    s.reveal(true)
+}
+
+/// With nothing selected, Copy takes the caret's line. A task is ticked too, as it's been used.
+priv fn State.copy_line(mut s: State) needs { ui.WindowHost } {
+    let line = chum.edit.line_at(s.buf.text, s.buf.at)
+    let (list, ticked, n) = chum.tasks.take(s.buf.text, line)
+    let words = if n == 1 { list[2..].clone() } else { s.buf.text[line.lo..line.hi].trim().clone() }
+    if words.is_empty() || !ui.engine.host_clipboard_write(s.host, words) { return }
+    if n == 1 { s.buf.rewrite(ticked) }
+    s.tell(if n == 1 { "Copied and ticked" } else { "Copied line" })
+}
+
+/// Hides the note and gives the keyboard back to the app before it.
+priv fn State.put_away(mut s: State) needs { chum.Mac, std.sys.Fs, std.sys.Clock } {
+    s.save()
+    s.remember()
+    chum.Mac.hide()
+}
+
+/// Marks the note unsaved and clears everything but the words.
+fn State.touched(mut s: State) needs { ui.WindowHost } {
+    let now = ui.WindowHost.now_ns()
+    s.save_at = .Some(now + SAVE_NS)
+    s.proof_at = now + PROOF_NS
+    s.chrome = false
+}
+
+fn State.offset(s: State, x: f32, y: f32) -> u64 {
+    if s.rendered() { return s.leaf_offset(x, y) }
+    let g = s.metrics()
+    let p = s.laid.page
+    if y + s.scroll < TOP { return 0 }
+    let row = row_for(s.laid.cards, g.line, y + s.scroll - TOP)
+    if row >= p.rows.len() { return s.buf.text.len() }
+    p.hit(s.buf.text, row, (x - g.left) / g.unit)
+}
+
+/// The task box under a click, as the byte inside it.
+priv fn State.box_under(s: State, x: f32, y: f32) -> Option<u64> {
+    if s.rendered() { return s.leaf_box(x, y) }
+    let g = s.metrics()
+    let p = s.laid.page
+    let row = row_for(s.laid.cards, g.line, y + s.scroll - TOP)
+    if y + s.scroll < TOP || row >= p.rows.len() { return .None }
+    let r = p.rows[row]
+    let para = p.paras[r.para]
+    let i = chum.flow.box_at(s.buf.text, para)?
+    if r.start != para.start { return .None }
+    let left = g.left + chum.grid.span(s.buf.text, r.start, i - 1).to_f32() * g.unit
+    if x >= left && x < left + g.unit * 6.0 { .Some(i) } else { .None }
+}
+
+priv fn State.drag_to(mut s: State, x: f32, y: f32) {
+    let at = s.offset(x, y)
+    match s.drag {
+        .None => ()
+        .Letter => s.buf.place(at, true)
+        .Word { from } => s.buf.select(join(from, chum.edit.word_at(s.buf.text, at), at < from.lo))
+        .Line { from } => s.buf.select(join(from, chum.edit.line_at(s.buf.text, at), at < from.lo))
+    }
+    s.reveal(true)
+}
+
+/// Both spans together, with the caret at the far end from where the drag began.
+priv fn join(a: chum.edit.Span, b: chum.edit.Span, back: bool) -> chum.edit.Span {
+    if back { chum.edit.Span { lo: a.hi, hi: b.lo } } else { chum.edit.Span { lo: a.lo, hi: std.num.max(a.hi, b.hi) } }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
+    s.lay()
+    s.typeset()
+    apply(mut s, move msg, mut cmds)
+    s.lay()
+    s.typeset()
+    s.catch_up()
+    if s.proof_at == 0 { s.proof_at = ui.WindowHost.now_ns() }
+}
+
+/// Checks the spelling of what changed, up to about `limit` bytes of it.
+priv fn State.proof(mut s: State, limit: u64) needs { ui.WindowHost, chum.Mac } {
+    s.lay()
+    let .Some(todo) = s.unproofed else { return }
+    let i = s.laid.page.rows[s.laid.page.row_at(todo.lo)].para
+    let spent: u64 = 0
+    s.unproofed = .None
+    while i < s.laid.page.paras.len() && s.laid.page.paras[i].start <= todo.hi {
+        let p = s.laid.page.paras[i]
+        if spent >= limit {
+            s.unproofed = .Some(chum.edit.Span { lo: p.start, hi: todo.hi })
+            break
+        }
+        s.typos.retain { t => t.hi < p.start || t.lo > p.end }
+        for t in chum.proof.check(s.buf.text, p) { s.typos.push(t) }
+        spent += p.end - p.start + 100
+        i += 1
+    }
+    s.proof_at = ui.WindowHost.now_ns()
+}
+
+/// Selects the next misspelling after the caret, going round at the end, and offers fixes for it.
+priv fn State.next_typo(mut s: State) needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
+    s.proof(std.u64.MAX)
+    let from = s.buf.selection().hi
+    let best: Option<chum.edit.Span> = .None
+    for t in s.typos {
+        if best is .Some(b) {
+            let ahead = t.lo >= from
+            if ahead == (b.lo >= from) { if t.lo < b.lo { best = .Some(t) } } else if ahead { best = .Some(t) }
+        } else { best = .Some(t) }
+    }
+    let .Some(t) = best else {
+        s.chrome = true
+        s.notice = .Some(Notice { text: if s.spelling { "No misspellings" } else { "Spelling is off" }, until: ui.WindowHost.now_ns() + NOTICE_NS / 2 })
+        return
+    }
+    s.buf.select(t)
+    s.reveal(false)
+    s.typeset()
+    s.catch_up()
+    let at = s.spot(t.lo)
+    s.open_menu(at.x, at.y + at.h)
+}
+
+/// Shows the menu for the selection at a point on the page, and does what's chosen.
+priv fn State.open_menu(mut s: State, x: f32, y: f32) needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
+    let sel = s.buf.selection()
+    let wrong = s.typos.contains(sel)
+    let guesses: str = ""
+    if wrong {
+        let p = s.laid.page.paras[s.laid.page.rows[s.laid.page.row_at(sel.lo)].para]
+        let out: [u8; 512] = [0; 512]
+        let n = chum.Mac.guesses(s.buf.text[p.start..p.end], sel.lo - p.start, sel.hi - p.start, mut out)
+        guesses = std.text.from_utf8_lossy(out[0..n])
+    }
+    let flags: u32 = (if wrong { 1 } else { 0 }) + (if s.buf.has_selection() { 2 } else { 0 }) + (if s.spelling { 4 } else { 0 })
+    if s.selected_card() is .Some(i) {
+        let file = s.files.get(s.laid.cards[i].link.name) ?? FileInfo {}
+        flags += if file.checked && !file.present { 24 } else { 8 }
+    }
+    choose(mut s, chum.Mac.menu(s.side_w() + x, y, guesses, flags), guesses)
+}
+
+/// Does what was picked from the right-click menu.
+priv fn choose(mut s: State, choice: u32, guesses: str) needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
+    if choice == 0 { return }
+    if choice < MENU_LEARN {
+        let fixes = guesses.split("\n")
+        s.buf.paste(fixes[choice.to_u64() - 1])
+        s.touched()
+        return
+    }
+    if choice == MENU_CUT { s.run(.Cut); return }
+    if choice == MENU_COPY { s.run(.Copy); return }
+    if choice == MENU_PASTE { s.run(.Paste); return }
+    if choice == MENU_ATTACH { s.run(.Attach); return }
+    if choice == MENU_PREVIEW { s.run(.Preview); return }
+    if choice == MENU_REVEAL { s.run(.RevealFile); return }
+    if choice == MENU_FILE_COPY { s.run(.CopyFile); return }
+    if choice == MENU_REMOVE { s.run(.RemoveFile); return }
+    let word = s.buf.selected()
+    if choice == MENU_SPELLING { s.spelling = !s.spelling; s.remember() }
+    if choice == MENU_LEARN { chum.Mac.learn(word) }
+    if choice == MENU_IGNORE { chum.Mac.ignore(word) }
+    // Any of these can change every mark in the note, so check it again.
+    s.typos = []
+    s.unproofed = .None
+    s.proofed = 0
+    s.lay()
+    s.proof_at = ui.WindowHost.now_ns()
+}
+
+priv fn apply(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
+    if msg is .Summon { s.summon(); return }
+    if msg is .Swabbed { s.take_swab(); return }
+    if msg is .ThumbnailReady { return }
+    if msg is .Away {
+        if s.over_text { let _ = ui.WindowHost.set_cursor(s.host, CURSOR_ARROW) }
+        s.over = false
+        s.over_text = false
+        return
+    }
+    if msg is .Blink {
+        s.caret_on = !s.caret_on
+        s.blinks += 1
+        s.blink_at = ui.WindowHost.now_ns() + BLINK_NS
+        return
+    }
+    if msg is .SaveDue { s.save(); return }
+    if msg is .ProofDue { s.proof(PROOF_BYTES); return }
+    if msg is .NoticeDone { s.notice = .None; return }
+    if msg is .Page { on: here } {
+        s.page_on = here
+        return
+    }
+    match msg {
+        .Dropped => { let _ = s.collect(2) }
+        .Run { cmd } => { s.compose = ""; s.run(cmd) }
+        .Type { text } => {
+            s.compose = ""
+            s.buf.write(s.laid.page, text, true)
+            s.touched()
+            s.reveal(true)
+        }
+        .Compose { text, caret } => {
+            if !text.is_empty() && s.buf.has_selection() { let _ = s.buf.cut(); s.touched() }
+            s.compose = text.clone()
+            s.compose_at = caret
+        }
+        .Follow { x, y } => { s.follow_link(x, y); return }
+        .Down { x, y, clicks, extend } => {
+            s.inside = s.on_leaf(x)
+            // The first click can bring marks back and move the words, so the next ones go by it.
+            let at = if clicks > 1 && s.rendered() { s.buf.at } else { s.offset(x, y) }
+            s.compose = ""
+            if !extend && s.card_under(x, y) is .Some(i) {
+                s.buf.select_file(s.laid.page, s.laid.cards[i].row)
+                s.drag = .None
+                if clicks >= 2 { s.file_command(1) }
+            } else if clicks == 1 && !extend && s.box_under(x, y) is .Some(i) {
+                s.buf.toggle_box(i)
+                s.touched()
+            } else if clicks % 3 == 2 {
+                let from = chum.edit.word_at(s.buf.text, at)
+                s.buf.select(from)
+                s.drag = .Word { from }
+            } else if clicks % 3 == 0 {
+                let from = chum.edit.line_at(s.buf.text, at)
+                s.buf.select(from)
+                s.drag = .Line { from }
+            } else {
+                s.buf.place(at, extend)
+                s.drag = .Letter
+            }
+            s.chrome = true
+        }
+        .Menu { x, y } => {
+            s.inside = s.on_leaf(x)
+            let at = s.offset(x, y)
+            let sel = s.buf.selection()
+            s.compose = ""
+            // A click outside the selection moves it to the misspelled word there, or just to the click.
+            if s.card_under(x, y) is .Some(i) {
+                s.buf.select_file(s.laid.page, s.laid.cards[i].row)
+            } else if !s.buf.has_selection() || at < sel.lo || at > sel.hi {
+                s.buf.place(at, false)
+                for t in s.typos { if t.lo <= at && at <= t.hi { s.buf.select(t) } }
+            }
+            s.open_menu(x, y)
+        }
+        .Drag { x, y } => s.drag_to(x, y)
+        .Release => s.drag = .None
+        .Stir { text } => {
+            s.chrome = true
+            s.over = true
+            if text != s.over_text {
+                s.over_text = text
+                let _ = ui.WindowHost.set_cursor(s.host, if text { CURSOR_TEXT } else { CURSOR_ARROW })
+            }
+            return
+        }
+        .Scroll { x, dy } => {
+            let g = s.metrics()
+            let (lo, hi) = s.limits(g, s.laid.page.rows.len())
+            let leaf = s.on_leaf(x)
+            s.glide = false
+            if leaf { s.read = std.f32.max(0.0, std.f32.min(s.read_max(), s.read + dy)) } else { s.scroll = std.f32.max(lo, std.f32.min(hi, s.scroll + dy)) }
+            // Two pages side by side stay on the same part of the note.
+            if s.mode is .Split { s.align(leaf, s.share(leaf) * g.h) }
+            return
+        }
+        .Window { info } => {
+            let back = info.focused && !s.focused
+            if s.focused && !info.focused { s.save(); s.remember() }
+            s.full = chum.Mac.full_screen() == 1
+            s.w = info.w
+            s.grown = false
+            s.h = info.h
+            if !s.full { s.own_w = info.w }
+            s.focused = info.focused
+            if back { s.reload(); s.reset_files = true }
+            s.lay()
+            let (lo, hi) = s.limits(s.metrics(), s.laid.page.rows.len())
+            s.scroll = std.f32.max(lo, std.f32.min(hi, s.scroll))
+            if s.mode is .Split { s.follow = .Source }
+        }
+        .Query { text } => {
+            s.query = text.clone()
+            s.pick = 0
+            s.roll = 0.0
+            s.roll_glide = false
+            s.refilter()
+            if s.panel is .Find { s.needle = text.clone(); s.seek_first() }
+        }
+        .ChooseRow { at } => { s.pick = at; s.choose_row() }
+        .OpenNote { path } => { s.close_panel(); s.needle = ""; s.visit(path) }
+        .Point { at } => { s.pick = at; return }
+        .Roll { dy } => {
+            let n = s.pick_count()
+            let (row, tall) = list_size(s, n)
+            s.roll_glide = false
+            s.roll = std.f32.max(0.0, std.f32.min(n.to_f32() * row - tall, s.roll + dy))
+            return
+        }
+        .Nothing => ()
+        .Restore => s.restore()
+        .NextCount => s.count = match s.count { .Words => .Characters, .Characters => .Minutes, .Minutes => .Words }
+        .Blink | .SaveDue | .ProofDue | .NoticeDone | .Summon | .Swabbed | .Away | .ThumbnailReady | .Page { .. } => ()
+    }
+    s.caret_on = true
+    s.blinks = 0
+    s.blink_at = ui.WindowHost.now_ns() + BLINK_NS
+    cmds.focus(if s.panel is .None { ui.key("root").child("body").child("page") } else { field_id() })
+}
+
+/// Comes to the front from wherever you are, or goes back to the app before if already there.
+priv fn State.summon(mut s: State) needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
+    if s.focused && s.shown { s.put_away(); return }
+    chum.Mac.show()
+    // A closed window opens again on the next turn. An open one just needs to come forward.
+    if s.shown { let _ = ui.WindowHost.set_visible(s.host, 1) }
+    s.shown = true
+}
+
+/// Handles what the runner doesn't pass on as messages: closing, quitting, and the Dock icon.
+/// Closing only puts the window away, so the shortcut keeps working. Command-Q quits.
+pub fn after_turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
+    for i in 0..r.ev_n {
+        let ev = r.ev_buf.get(i)
+        if ev.kind == ui.EV_REOPEN { s.shown = true }
+        if ev.kind != ui.engine.EV_QUIT { continue }
+        s.save()
+        if (ev.mods & ui.QUIT_APP) != 0 { r.request_quit(); continue }
+        s.shown = false
+        chum.Mac.hide()
+    }
+    if s.quit { r.request_quit() }
+    // Permission can arrive at any time, from System Settings.
+    if s.gestures && !s.watching && chum.Mac.trusted() == 1 { s.watching = chum.Mac.gestures(1) == 1 }
+    if !s.shown { return }
+    s.full = chum.Mac.full_screen() == 1
+    if s.full { s.managed = false; s.asked = 0.0 }
+    if s.side_due {
+        s.side_due = false
+        s.toggle_sidebar()
+        r.invalidate(ui.app.MAIN)
+        r.wake_now()
+    }
+    let changed = s.typeset()
+    if s.sync_files() || changed { r.invalidate(ui.app.MAIN); r.wake_now() }
+    if chum.Mac.live_resizing() == 0 && !s.full {
+        let most = chum.Mac.max_height()
+        if most > 0.0 { s.max_h = most }
+        let chosen = chum.Mac.chosen_height()
+        if chosen > 0.0 { s.choose_height(chosen) }
+        let want = s.want_h()
+        if std.f32.abs(want - s.asked) >= 1.0 {
+            s.asked = want
+            s.managed = chum.Mac.fit(want) > 0.0
+        }
+    }
+    // They have a place of their own above the sidebar.
+    let lights = s.sidebar || (s.over && s.chrome)
+    if s.lights != lights {
+        s.lights = lights
+        chum.Mac.lights(if s.lights { 1 } else { 0 })
+    }
+}
+
+/// Where byte `at` is beside the sidebar, on the page that has the caret.
+fn State.spot(s: State, at: u64) -> ui.Rect {
+    if s.rendered() { return s.leaf_spot(at) }
+    let g = s.metrics()
+    let p = s.laid.page
+    let row = p.row_at(at)
+    let x = g.left + p.x_at(s.buf.text, row, at).to_f32() * g.unit
+    let y = row_y(s.laid.cards, g.line, row)
+    ui.Rect.new(x, TOP + y - s.scroll, 2.0, row_y(s.laid.cards, g.line, row + 1) - y)
+}
+
+/// Where the caret is in the window, so accents and input methods open beside it.
+pub fn State.ime(s: State) -> ui.ImeCursor {
+    let at = s.spot(s.buf.at)
+    ui.ImeCursor.at(ui.Rect.new(s.side_w() + at.x, at.y, at.w, at.h), 0, 0)
+}
+
+/// Declares the window and the timers it needs right now.
+pub fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Chum", ui.app.WindowSpec {
+        kind: .Standard { initial_size: s.first, min: .Some(ui.app.Size.new(s.min_w(), MIN_H)), close: .Hide, visible: s.shown }
+        theme: if s.light { .Light } else { .Dark }
+        motion: if s.calm { .Reduced } else { .Full }
+    })
+    sh.on_change { info => .Window { info } }
+    if s.focused && s.page_on && s.blinks < BLINKS && !s.buf.has_selection() { sh.at("blink", s.blink_at, .Blink) }
+    if s.save_at is .Some(at) { sh.at("save", at, .SaveDue) }
+    if s.notice is .Some(n) { sh.at("notice", n.until, .NoticeDone) }
+    if s.unproofed is .Some(_) { sh.at("proof", s.proof_at, .ProofDue) }
+}
