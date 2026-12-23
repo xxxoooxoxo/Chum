@@ -1,7 +1,15 @@
 // The few things Chum asks macOS for directly.
 #import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#include <objc/runtime.h>
+#include <pthread.h>
 #include <stdint.h>
 
+extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+// The library's event kinds, and the `Hotkey` ids that app.blood gives this file's messages.
+enum { EV_DOWN = 4, EV_UP = 5, EV_HOTKEY = 11, RIGHT_BUTTON = 1 << 16 };
+enum { HOTKEY_SUMMON = 1, HOTKEY_SWABBED = 2, HOTKEY_PROOFED = 5 };
 extern void chum_install_drops(NSWindow *, uint64_t);
 extern BOOL chum_paste_has_file(NSPasteboard *);
 static NSWindow *note_window(void);
@@ -57,6 +65,24 @@ static uint64_t bytes_in(NSString *s, NSUInteger from, NSUInteger count) {
     return [[s substringWithRange:NSMakeRange(from, count)] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
 }
 
+// Writes where each misspelling in `found` starts and ends, and returns how many there are.
+static uint64_t typo_bytes(NSString *s, NSArray<NSTextCheckingResult *> *found, uint64_t *out, size_t cap) {
+    uint64_t n = 0, at = 0;
+    NSUInteger seen = 0;
+    for (NSTextCheckingResult *r in found) {
+        // Short lines also bring back a note that their language is unknown.
+        if (r.resultType != NSTextCheckingTypeSpelling) continue;
+        if (n * 2 + 2 > cap || r.range.location < seen) break;
+        at += bytes_in(s, seen, r.range.location - seen);
+        out[n * 2] = at;
+        at += bytes_in(s, r.range.location, r.range.length);
+        out[n * 2 + 1] = at;
+        seen = NSMaxRange(r.range);
+        n++;
+    }
+    return n;
+}
+
 // Writes the start and end of each misspelling into `out` and returns how many there are.
 uint64_t chum_mac_typos(const uint8_t *text, size_t len, uint64_t *out, size_t cap) {
     @autoreleasepool {
@@ -65,21 +91,64 @@ uint64_t chum_mac_typos(const uint8_t *text, size_t len, uint64_t *out, size_t c
         NSArray<NSTextCheckingResult *> *found = [NSSpellChecker.sharedSpellChecker checkString:s
             range:NSMakeRange(0, s.length) types:NSTextCheckingTypeSpelling options:nil
             inSpellDocumentWithTag:spell_tag() orthography:NULL wordCount:NULL];
-        uint64_t n = 0, at = 0;
-        NSUInteger seen = 0;
-        for (NSTextCheckingResult *r in found) {
-            // Short lines also bring back a note that their language is unknown.
-            if (r.resultType != NSTextCheckingTypeSpelling) continue;
-            if (n * 2 + 2 > cap || r.range.location < seen) break;
-            at += bytes_in(s, seen, r.range.location - seen);
-            out[n * 2] = at;
-            at += bytes_in(s, r.range.location, r.range.length);
-            out[n * 2 + 1] = at;
-            seen = NSMaxRange(r.range);
-            n++;
-        }
-        return n;
+        return typo_bytes(s, found, out, cap);
     }
+}
+
+// The background check under way: which one it is, how many paragraphs are still out, and the
+// misspellings so far. Answers come back on any thread.
+static pthread_mutex_t g_proof_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_proof_ticket = 0, g_proof_left = 0;
+static NSMutableData *g_proof_found = nil;
+
+// Checks paragraphs in the background, in place of any check already under way. `paras` holds each
+// one's offset in the note and its length, and `text` holds them end to end. Posts HOTKEY_PROOFED
+// to `host` when every answer is in.
+void chum_mac_ask_typos(uint64_t host, uint64_t ticket, const uint64_t *paras, size_t n, const uint8_t *text, size_t len) {
+    @autoreleasepool {
+        NSSpellChecker *checker = NSSpellChecker.sharedSpellChecker;
+        NSInteger tag = spell_tag();
+        size_t count = n / 2, at = 0;
+        pthread_mutex_lock(&g_proof_mu);
+        g_proof_ticket = ticket;
+        g_proof_left = count;
+        g_proof_found = [NSMutableData data];
+        pthread_mutex_unlock(&g_proof_mu);
+        if (count == 0) { (void)blood_ui_post_event(host, EV_HOTKEY, 0, HOTKEY_PROOFED, 0); return; }
+        for (size_t i = 0; i < count; i++) {
+            uint64_t start = paras[i * 2], size = paras[i * 2 + 1];
+            NSString *s = (at + size <= len ? utf8(text + at, size) : nil) ?: @"";
+            at += size;
+            [checker requestCheckingOfString:s range:NSMakeRange(0, s.length) types:NSTextCheckingTypeSpelling options:nil
+                inSpellDocumentWithTag:tag completionHandler:^(NSInteger seq, NSArray<NSTextCheckingResult *> *found, NSOrthography *o, NSInteger words) {
+                (void)seq; (void)o; (void)words;
+                uint64_t spans[128];
+                uint64_t got = typo_bytes(s, found, spans, 128) * 2;
+                for (uint64_t k = 0; k < got; k++) spans[k] += start;
+                pthread_mutex_lock(&g_proof_mu);
+                bool last = false;
+                if (g_proof_ticket == ticket) {
+                    [g_proof_found appendBytes:spans length:got * sizeof(uint64_t)];
+                    last = --g_proof_left == 0;
+                }
+                pthread_mutex_unlock(&g_proof_mu);
+                if (last) (void)blood_ui_post_event(host, EV_HOTKEY, 0, HOTKEY_PROOFED, 0);
+            }];
+        }
+    }
+}
+
+// Writes the start and end of each misspelling that check `ticket` found and returns how many there
+// are, or UINT64_MAX if that check isn't done or another took its place.
+uint64_t chum_mac_found_typos(uint64_t ticket, uint64_t *out, size_t cap) {
+    pthread_mutex_lock(&g_proof_mu);
+    uint64_t n = UINT64_MAX;
+    if (g_proof_ticket == ticket && g_proof_left == 0) {
+        n = MIN(g_proof_found.length / sizeof(uint64_t), cap) / 2;
+        memcpy(out, g_proof_found.bytes, n * 2 * sizeof(uint64_t));
+    }
+    pthread_mutex_unlock(&g_proof_mu);
+    return n;
 }
 
 // Writes up to five fixes for the word at bytes `lo..hi` of `text`, one per line.
@@ -179,8 +248,6 @@ uint32_t chum_mac_menu(float x, float y, const uint8_t *guesses, size_t len, uin
 static void watch_full_screen(NSWindow *note);
 
 // Blood's window code leaves these to AppKit, so they're passed on as its own events.
-extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
-enum { EV_DOWN = 4, EV_UP = 5, EV_HOTKEY = 11, RIGHT_BUTTON = 1 << 16 };
 static uint64_t g_host = 0;
 
 void chum_mac_watch_right_clicks(uint64_t host) {
@@ -199,6 +266,79 @@ void chum_mac_watch_right_clicks(uint64_t host) {
         (void)blood_ui_post_event(g_host, EV_UP, RIGHT_BUTTON, lround(p.x * 16.0), lround(y * 16.0));
         return nil;
     }];
+}
+
+// Keeping up with the keys
+//
+// The screen shows frames in the order they're sent, one per refresh. An animation already sends
+// one per refresh, so a key pressed during it adds a frame that never drains, and every key after
+// that shows two or three refreshes late. To stop that, Chum waits for the screen to catch up
+// before it reads the keyboard, and the keys pressed meanwhile all go in the next frame.
+
+// The most frames that can be on their way to the screen when Chum reads the keyboard. macOS needs
+// two to animate at full speed.
+enum { MOST_AHEAD = 2, SENT = 8 };
+static const double LOST_AFTER = 0.1, LONGEST_WAIT = 0.04;
+static pthread_mutex_t g_sent_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_shown = PTHREAD_COND_INITIALIZER;
+// When each recent frame was sent, or 0 once it's on screen.
+static double g_sent[SENT];
+static uint32_t g_next_sent = 0;
+
+@interface ChumPage : CAMetalLayer
+@end
+
+@implementation ChumPage
+- (id<CAMetalDrawable>)nextDrawable {
+    id<CAMetalDrawable> frame = [super nextDrawable];
+    // Frames drawn in step with a window resize don't queue.
+    if (!frame || self.presentsWithTransaction) return frame;
+    double now = CACurrentMediaTime();
+    pthread_mutex_lock(&g_sent_mu);
+    uint32_t i = g_next_sent++ % SENT;
+    g_sent[i] = now;
+    pthread_mutex_unlock(&g_sent_mu);
+    [frame addPresentedHandler:^(id<MTLDrawable> shown) {
+        (void)shown;
+        pthread_mutex_lock(&g_sent_mu);
+        if (g_sent[i] == now) g_sent[i] = 0;
+        pthread_cond_signal(&g_shown);
+        pthread_mutex_unlock(&g_sent_mu);
+    }];
+    return frame;
+}
+@end
+
+static uint32_t frames_ahead(double now) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < SENT; i++) if (g_sent[i] > now - LOST_AFTER) n++;
+    return n;
+}
+
+static void wait_for_screen(CFRunLoopObserverRef observer, CFRunLoopActivity activity, void *info) {
+    (void)observer; (void)activity; (void)info;
+    double start = CACurrentMediaTime(), now = start;
+    pthread_mutex_lock(&g_sent_mu);
+    while (frames_ahead(now) > MOST_AHEAD && now - start < LONGEST_WAIT) {
+        struct timespec left = { 0, (long)((LONGEST_WAIT - (now - start)) * 1e9) };
+        (void)pthread_cond_timedwait_relative_np(&g_shown, &g_sent_mu, &left);
+        now = CACurrentMediaTime();
+    }
+    // A hidden window may never report its frames, so don't wait for the same ones twice.
+    if (now - start >= LONGEST_WAIT) memset(g_sent, 0, sizeof g_sent);
+    pthread_mutex_unlock(&g_sent_mu);
+}
+
+void chum_mac_keep_up(void) {
+    for (NSView *view in note_window().contentView.subviews) {
+        // Any other class would mean something else has already changed this layer.
+        if (object_getClass(view.layer) != CAMetalLayer.class) continue;
+        object_setClass(view.layer, ChumPage.class);
+        CFRunLoopObserverRef o = CFRunLoopObserverCreate(NULL, kCFRunLoopEntry | kCFRunLoopBeforeTimers, true, 0, wait_for_screen, NULL);
+        CFRunLoopAddObserver(CFRunLoopGetMain(), o, kCFRunLoopCommonModes);
+        CFRelease(o);
+        return;
+    }
 }
 
 // The window
@@ -440,7 +580,7 @@ void chum_mac_reveal(const uint8_t *path, size_t len) {
 // Double-tapping Shift, from any app: the right one shows or hides Chum, and the left one swabs
 // the selected text. Watching the keyboard needs the Accessibility permission.
 
-enum { LEFT_SHIFT = 56, RIGHT_SHIFT = 60, HOTKEY_SUMMON = 1, HOTKEY_SWABBED = 2 };
+enum { LEFT_SHIFT = 56, RIGHT_SHIFT = 60 };
 static NSString *g_swabbed = nil;
 static CFMachPortRef g_tap = NULL;
 static CFRunLoopSourceRef g_tap_source = NULL;

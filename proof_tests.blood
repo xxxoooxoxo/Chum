@@ -17,6 +17,35 @@ test "only prose is checked, and offsets survive accents and emoji" {
     }
 }
 
+/// Waits for the background check to finish.
+priv fn answered(ticket: u64) -> Vec<chum.edit.Span> needs { std.sys.Clock, chum.Mac } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < 4000 {
+        if answer(ticket) is .Some(found) { return found }
+        std.time.sleep(std.time.millis(10))
+    }
+    assert false
+    []
+}
+
+test "a background check finds the same words, and a newer one takes its place" {
+    provide { std.sys.Host, chum.Mac } {
+        let text = "I beleive café 👩‍👧 is **evry** good word.\n```\nbeleive\n```\n\n# A definately big heading\n- [ ] Plain yoghurt"
+        let p = chum.flow.page(text, 1000, 0)
+        let expected: Vec<chum.edit.Span> = []
+        for q in p.paras { for t in check(text, q) { expected.push(t) } }
+        assert expected.len() == 3
+        ask(0, 1, "A wheather map", chum.flow.page("A wheather map", 1000, 0).paras)
+        ask(0, 2, text, p.paras)
+        let got = answered(2)
+        assert answer(1) is .None
+        got.sort_by { a, b => a.lo.cmp(b.lo) }
+        assert got == expected
+        ask(0, 3, "", [])
+        assert answer(3) is .Some(none) && none.is_empty()
+    }
+}
+
 test "marks move with the text and a changed word loses its mark" {
     let spans = [chum.edit.Span { lo: 2, hi: 5 }, chum.edit.Span { lo: 10, hi: 14 }]
     let v: Vec<chum.edit.Span> = [spans[0], spans[1]]

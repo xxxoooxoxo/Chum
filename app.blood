@@ -36,6 +36,7 @@ pub const SUMMON: u32 = 1
 priv const SWABBED: u32 = 2
 priv const DROPPED: u32 = 3
 priv const THUMBNAIL_READY: u32 = 4
+priv const PROOFED: u32 = 5
 pub const SUMMON_KEY: u64 = 38
 pub const SUMMON_MODS: u64 = 12
 priv const NOTICE_NS: u64 = 8_000_000_000
@@ -179,6 +180,7 @@ pub enum Msg {
     Blink
     SaveDue
     ProofDue
+    Proofed
     Window { info: ui.WindowInfo }
     /// A click on a row in a pop-up list.
     ChooseRow { at: u64 }
@@ -229,6 +231,15 @@ priv struct Laid {
     needle: str = ""
     /// What Vim was looking for.
     sought: str = ""
+}
+
+/// A spelling check under way in the background: the part of the note it covers, and what comes after.
+@derive(Copy)
+priv struct Proofing {
+    ticket: u64
+    lo: u64
+    hi: u64
+    rest: Option<chum.edit.Span> = .None
 }
 
 pub struct State {
@@ -312,6 +323,9 @@ pub struct State {
     unproofed: Option<chum.edit.Span> = .None
     proofed: u64 = 0
     proof_at: u64 = 0
+    /// The check under way in the background, if the note hasn't changed since it began.
+    proofing: Option<Proofing> = .None
+    tickets: u64 = 0
     /// The open note's file, which may not exist yet.
     path: str = ""
     buf: chum.edit.Buffer = chum.edit.Buffer.new("")
@@ -446,6 +460,7 @@ fn State.lay(mut s: State) {
             s.unproofed = .Some(chum.edit.Span { lo: 0, hi: s.buf.text.len() })
         }
         s.proofed = rev
+        s.proofing = .None
     }
     let sought = if s.vim_on && s.needle.is_empty() { s.vim.sought() } else { "" }
     if s.laid.marks_rev != rev || s.laid.needle != s.needle || s.laid.sought != sought {
@@ -1189,30 +1204,60 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Window
     if s.proof_at == 0 { s.proof_at = ui.WindowHost.now_ns() }
 }
 
-/// Checks the spelling of what changed, up to about `limit` bytes of it.
-priv fn State.proof(mut s: State, limit: u64) needs { ui.WindowHost, chum.Mac } {
+/// The paragraphs from `first` up to `stop` that hold what changed, up to about `limit` bytes.
+priv fn State.to_proof(s: State, todo: chum.edit.Span, limit: u64) -> (u64, u64) {
+    let paras = s.laid.page.paras
+    let first = s.laid.page.rows[s.laid.page.row_at(todo.lo)].para
+    let stop = first
+    let spent: u64 = 0
+    while stop < paras.len() && paras[stop].start <= todo.hi && spent < limit {
+        spent += paras[stop].end - paras[stop].start + 100
+        stop += 1
+    }
+    (first, stop)
+}
+
+/// Starts checking the spelling of what changed, some at a time, without holding up the keys.
+fn State.ask_proof(mut s: State) needs { chum.Mac } {
     s.lay()
     let .Some(todo) = s.unproofed else { return }
-    let i = s.laid.page.rows[s.laid.page.row_at(todo.lo)].para
-    let spent: u64 = 0
-    s.unproofed = .None
-    while i < s.laid.page.paras.len() && s.laid.page.paras[i].start <= todo.hi {
+    let (first, stop) = s.to_proof(todo, PROOF_BYTES)
+    let paras = s.laid.page.paras
+    let rest: Option<chum.edit.Span> = if stop < paras.len() && paras[stop].start <= todo.hi { .Some(chum.edit.Span { lo: paras[stop].start, hi: todo.hi }) } else { .None }
+    s.tickets += 1
+    s.proofing = .Some(Proofing { ticket: s.tickets, lo: paras[first].start, hi: paras[stop - 1].end, rest })
+    chum.proof.ask(s.host, s.tickets, s.buf.text, paras[first..stop])
+}
+
+/// Marks what the background check found, unless the note has changed since.
+priv fn State.take_proof(mut s: State) needs { ui.WindowHost, chum.Mac } {
+    s.lay()
+    let .Some(job) = s.proofing else { return }
+    let .Some(found) = chum.proof.answer(job.ticket) else { return }
+    s.typos.retain { t => t.hi < job.lo || t.lo > job.hi }
+    for t in found { s.typos.push(t) }
+    s.unproofed = job.rest
+    s.proofing = .None
+    s.proof_at = ui.WindowHost.now_ns()
+}
+
+/// Checks the spelling of everything that changed, and waits for it.
+priv fn State.proof_now(mut s: State) needs { chum.Mac } {
+    s.lay()
+    let .Some(todo) = s.unproofed else { return }
+    let (first, stop) = s.to_proof(todo, std.u64.MAX)
+    for i in first..stop {
         let p = s.laid.page.paras[i]
-        if spent >= limit {
-            s.unproofed = .Some(chum.edit.Span { lo: p.start, hi: todo.hi })
-            break
-        }
         s.typos.retain { t => t.hi < p.start || t.lo > p.end }
         for t in chum.proof.check(s.buf.text, p) { s.typos.push(t) }
-        spent += p.end - p.start + 100
-        i += 1
     }
-    s.proof_at = ui.WindowHost.now_ns()
+    s.unproofed = .None
+    s.proofing = .None
 }
 
 /// Selects the next misspelling after the caret, going round at the end, and offers fixes for it.
 priv fn State.next_typo(mut s: State) needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
-    s.proof(std.u64.MAX)
+    s.proof_now()
     let from = s.buf.selection().hi
     let best: Option<chum.edit.Span> = .None
     for t in s.typos {
@@ -1277,6 +1322,7 @@ priv fn choose(mut s: State, choice: u32, guesses: str) needs { ui.WindowHost, c
     // Any of these can change every mark in the note, so check it again.
     s.typos = []
     s.unproofed = .None
+    s.proofing = .None
     s.proofed = 0
     s.lay()
     s.proof_at = ui.WindowHost.now_ns()
@@ -1299,7 +1345,8 @@ priv fn apply(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         return
     }
     if msg is .SaveDue { s.save(); return }
-    if msg is .ProofDue { s.proof(PROOF_BYTES); return }
+    if msg is .ProofDue { s.ask_proof(); return }
+    if msg is .Proofed { s.take_proof(); return }
     if msg is .NoticeDone { s.notice = .None; return }
     if msg is .Page { on: here } {
         s.page_on = here
@@ -1430,7 +1477,7 @@ priv fn apply(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         .Nothing => ()
         .Restore => s.restore()
         .NextCount => s.count = match s.count { .Words => .Characters, .Characters => .Minutes, .Minutes => .Words }
-        .Blink | .SaveDue | .ProofDue | .NoticeDone | .Summon | .Swabbed | .Away | .ThumbnailReady | .Page { .. } => ()
+        .Blink | .SaveDue | .ProofDue | .Proofed | .NoticeDone | .Summon | .Swabbed | .Away | .ThumbnailReady | .Page { .. } => ()
     }
     s.caret_on = true
     s.blinks = 0
@@ -1522,5 +1569,6 @@ pub fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if s.focused && s.page_on && s.blinks < BLINKS && !s.buf.has_selection() && !s.block() { sh.at("blink", s.blink_at, .Blink) }
     if s.save_at is .Some(at) { sh.at("save", at, .SaveDue) }
     if s.notice is .Some(n) { sh.at("notice", n.until, .NoticeDone) }
-    if s.unproofed is .Some(_) { sh.at("proof", s.proof_at, .ProofDue) }
+    // The answer comes back through the window, so wait for there to be one.
+    if s.host != 0 && s.unproofed is .Some(_) && s.proofing is .None { sh.at("proof", s.proof_at, .ProofDue) }
 }

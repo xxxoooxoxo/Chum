@@ -12,10 +12,35 @@ priv fn prose(text: str, p: chum.flow.Para) -> std.bytes.Bytes {
     out
 }
 
+priv fn has_prose(p: chum.flow.Para) -> bool { !(p.block is .Code | .Rule | .Attachment) && p.start < p.end }
+
+/// Starts checking `paras` in the background as check `ticket`.
+pub fn ask(host: u64, ticket: u64, text: str, paras: [chum.flow.Para]) needs { chum.Mac } {
+    let at: Vec<u64> = []
+    let words = std.bytes.Bytes.with_capacity(0)
+    for p in paras {
+        if !has_prose(p) { continue }
+        at.push(p.start)
+        at.push(p.end - p.start)
+        words.push_bytes(prose(text, p))
+    }
+    chum.Mac.ask_typos(host, ticket, at, words)
+}
+
+/// The misspelled words that check `ticket` found, once it's done.
+pub fn answer(ticket: u64) -> Option<Vec<chum.edit.Span>> needs { chum.Mac } {
+    let found: [u64; 1024] = [0; 1024]
+    let n = chum.Mac.found_typos(ticket, mut found)
+    if n == std.u64.MAX { return .None }
+    let out: Vec<chum.edit.Span> = []
+    for i in 0..n { out.push(chum.edit.Span { lo: found[i * 2], hi: found[i * 2 + 1] }) }
+    .Some(out)
+}
+
 /// The misspelled words in paragraph `p`.
 pub fn check(text: str, p: chum.flow.Para) -> Vec<chum.edit.Span> needs { chum.Mac } {
     let out: Vec<chum.edit.Span> = []
-    if p.block is .Code | .Rule | .Attachment || p.start == p.end { return out }
+    if !has_prose(p) { return out }
     let found: [u64; 128] = [0; 128]
     let words = prose(text, p)
     let n = chum.Mac.typos(words, mut found)

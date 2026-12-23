@@ -12,6 +12,13 @@ pub extern service Mac {
     fn reduce_motion() -> u32 = "chum_mac_reduce_motion"
     /// Writes the start and end byte of each misspelling into `out` and returns how many there are.
     fn typos(text: [u8], mut out: [u64]) -> u64 = "chum_mac_typos"
+    /// Checks paragraphs in the background, in place of any check already under way. `paras` holds
+    /// each one's offset in the note and its length, and `text` holds them end to end. Window
+    /// `host` gets a `PROOFED` message when it's done.
+    fn ask_typos(host: u64, ticket: u64, paras: [u64], text: [u8]) = "chum_mac_ask_typos"
+    /// Writes the start and end byte of each misspelling that check `ticket` found and returns how
+    /// many there are, or `std.u64.MAX` if it isn't done or another check took its place.
+    fn found_typos(ticket: u64, mut out: [u64]) -> u64 = "chum_mac_found_typos"
     /// Writes up to five fixes for the word at `lo..hi`, one per line, and returns their length.
     fn guesses(text: [u8], lo: u64, hi: u64, mut out: [u8]) -> u64 = "chum_mac_guesses"
     fn learn(word: [u8]) = "chum_mac_learn"
@@ -20,6 +27,9 @@ pub extern service Mac {
     fn menu(x: f32, y: f32, guesses: [u8], flags: u32) -> u32 = "chum_mac_menu"
     /// Sends right clicks to window `host` as its own events.
     fn watch_right_clicks(host: u64) = "chum_mac_watch_right_clicks"
+    /// Waits for the screen to catch up before each look at the keyboard, so keys never queue
+    /// behind frames that are already out of date. Call it once, when the window opens.
+    fn keep_up() = "chum_mac_keep_up"
     /// Keeps the window above other apps, or stops. The first call also restores its place.
     fn float(on: u32) = "chum_mac_float"
     /// The tallest the window may grow by itself, or 0 with no window.

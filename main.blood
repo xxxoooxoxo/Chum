@@ -41,6 +41,7 @@ pub fn main() -> u8 {
             if s.host == 0 {
                 s.host = r.window_handle(ui.app.MAIN)
                 chum.Mac.watch_right_clicks(s.host)
+                chum.Mac.keep_up()
                 chum.Mac.float(if s.on_top { 1 } else { 0 })
                 s.shown = true
                 let _ = ui.WindowHost.register_hotkey(s.host, chum.app.SUMMON.to_u64(), chum.app.SUMMON_KEY, chum.app.SUMMON_MODS)

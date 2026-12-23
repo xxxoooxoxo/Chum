@@ -349,6 +349,15 @@ priv fn wrong(g: Rig) -> Vec<str> {
     out
 }
 
+/// Waits out the pause before a check, then the check itself, which happens in the background.
+priv fn proofed(mut g: Rig, pause: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, chum.Mac } {
+    run_for(mut g, pause)
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < 4000 && !(g.s.unproofed is .None) { run_for(mut g, 20) }
+    assert g.s.unproofed is .None && g.s.proofing is .None
+    wrong(g)
+}
+
 test "misspellings are marked after a pause and can be fixed, ignored or turned off" {
     provide { std.sys.Host, ui.WindowHost, chum.Mac } {
         let tmp = std.r#test.TempDir.with_prefix("chum")?
@@ -356,7 +365,7 @@ test "misspellings are marked after a pause and can be fixed, ignored or turned 
         let dir = std.path.join(tmp.path(), "notes")
         chum.library.save(dir, std.path.join(dir, "a.md"), "# Camping\n\nWe definately need a new tent.\n\nThe wheather looks fine, and `teh` code is left alone.")?
         let g = rig(dir, std.path.join(tmp.path(), "settings.json"))
-        assert wrong(g) == ["definately", "wheather"]
+        assert proofed(mut g, 0) == ["definately", "wheather"]
         shot(g, "10-spelling")
         // A right click selects the word, ready to fix.
         let page = geo(g.s.w, g.s.h, SIZE)
@@ -368,11 +377,9 @@ test "misspellings are marked after a pause and can be fixed, ignored or turned 
         assert g.s.buf.selected() == "definately"
         choose(mut g.s, 1, "definitely\ndefiantly")
         assert g.s.buf.text.contains("We definitely need")
-        run_for(mut g, 450)
-        assert wrong(g) == ["wheather"]
+        assert proofed(mut g, 400) == ["wheather"]
         key(g, 'z', 1)
-        run_for(mut g, 450)
-        assert wrong(g) == ["definately", "wheather"]
+        assert proofed(mut g, 400) == ["definately", "wheather"]
         // Command-semicolon steps through them, and typing before a mark moves it.
         key(g, ';', 1)
         run_for(mut g, 60)
@@ -385,14 +392,35 @@ test "misspellings are marked after a pause and can be fixed, ignored or turned 
         run_for(mut g, 60)
         assert g.s.buf.selected() == "definately"
         choose(mut g.s, MENU_IGNORE, "")
-        run_for(mut g, 100)
-        assert wrong(g) == ["wheather"]
+        assert proofed(mut g, 40) == ["wheather"]
         choose(mut g.s, MENU_SPELLING, "")
         run_for(mut g, 100)
         assert g.s.typos.is_empty() && !g.s.spelling
         let again = State { dir: dir.clone(), prefs: g.s.prefs.clone() }
         again.recall()
         assert !again.spelling
+        g.r.close()
+    }
+}
+
+test "typing while the spelling is being checked never leaves a mark in the wrong place" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "notes")
+        chum.library.save(dir, std.path.join(dir, "a.md"), "We definately need a tent.\n\nThe wheather looks fine.")?
+        let g = rig(dir, "")
+        assert proofed(mut g, 0) == ["definately", "wheather"]
+        // A check is under way when the note changes, so its answer no longer fits.
+        key(g, 0xF700, 1)
+        write(g, "Hi, ")
+        run_for(mut g, 20)
+        g.s.ask_proof()
+        assert g.s.proofing is .Some(_)
+        write(g, "teh ")
+        run_for(mut g, 20)
+        assert g.s.proofing is .None && wrong(g) == ["definately", "wheather"]
+        assert proofed(mut g, 400) == ["definately", "teh", "wheather"]
         g.r.close()
     }
 }

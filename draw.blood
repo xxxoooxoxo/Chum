@@ -513,6 +513,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.key(.Hotkey { id: SWABBED }, ui.Mods {}, .Swabbed)
     v.key(.Hotkey { id: DROPPED }, ui.Mods {}, .Dropped)
     v.key(.Hotkey { id: THUMBNAIL_READY }, ui.Mods {}, .ThumbnailReady)
+    v.key(.Hotkey { id: PROOFED }, ui.Mods {}, .Proofed)
     // These also work while a pop-up's field has the keyboard.
     for ch in SHORTCUTS {
         let key = ui.KeyIn.Char { ch }
