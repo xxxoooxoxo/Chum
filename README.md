@@ -124,6 +124,12 @@ python3 tests/vim.py small 5
 python3 tests/vim.py random 200000 7
 ```
 
+`tests/monitor.m` checks that dragging the window to another monitor isn't mistaken for dragging its edge. It needs no second monitor. Build it and run it from this folder:
+
+```sh
+clang -fobjc-arc -framework AppKit -framework ApplicationServices -framework Metal -framework QuartzCore tests/monitor.m -o /tmp/chum-monitor && /tmp/chum-monitor
+```
+
 `tests/drive.swift` exercises the live app. It uses real mouse and keyboard input and temporarily replaces the clipboard. Use a separate idle test Mac with permission to post input. The driver checks the app PID, executable location, foreground application, mouse target and test-note marker.
 
 Run it from a fresh `/tmp/chum-check.XXXXXXXX` directory containing a copy of `Chum.app` and `drive.swift`. Give the test process its own home and preferences directory, in a folder named `home` beside the app. Point `CHUM_DIR` at a subdirectory named `notes-package` with a single `a.md` containing `# Quick trip` and a trailing newline. The driver creates its own fixtures. With the test app in front, run `CHUM_REMOTE_TEST=1 swift drive.swift "$pid" notes-package "$phase"` for each phase in order.

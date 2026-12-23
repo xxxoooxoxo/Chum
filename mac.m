@@ -524,7 +524,10 @@ static void watch_edges(NSWindow *note) {
         // Option and Shift resize in ways of their own, which are left to macOS.
         if (g_full || !(NSEvent.pressedMouseButtons & 1u)
             || (NSEvent.modifierFlags & (NSEventModifierFlagOption | NSEventModifierFlagShift))) return;
+        // macOS also resizes a window that's dragged to a monitor with less room. The button is down
+        // then too, but no edge is held, and the event isn't a mouse one.
         NSEvent *e = NSApp.currentEvent;
+        if (e.type != NSEventTypeLeftMouseDown && e.type != NSEventTypeLeftMouseDragged) return;
         g_from = note.frame;
         g_edges = edges_at(g_grab, g_from);
         NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:e.locationInWindow modifierFlags:0
