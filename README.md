@@ -48,7 +48,7 @@ Chum remembers whether the sidebar is open.
 
 ## Window height
 
-The window grows and shrinks with the note. To give it more height, drag its edge or use a window manager. It keeps at least that height, and still grows when the note needs more room. If you make the window shorter than the note, it keeps that height and scrolls. To go back to following the note, press ⌘K and choose **Fit Window to Note**.
+The window grows and shrinks with the note. To give it more height, drag its edge or use a window manager. The note is laid out again as you drag. It keeps at least that height, and still grows when the note needs more room. If you make the window shorter than the note, it keeps that height and scrolls. To go back to following the note, press ⌘K and choose **Fit Window to Note**.
 
 ## Swab text from other apps
 
@@ -100,7 +100,7 @@ Run it from a fresh `/tmp/chum-check.XXXXXXXX` directory containing a copy of `C
 1. `views`, `basic`, `picker`, `drag`, `rawdrag`, `menu`, `imports`, `formats`, `copy`, `quit`
 2. Relaunch the same copy with the same test directory and the new PID, then run `reopen` and `quit`.
 
-Run `resizing` by itself from a fresh directory, because it changes the note. It drags the window edge and sizes the window from outside.
+Run `resizing` by itself from a fresh directory, because it changes the note. It drags the window edge and sizes the window from outside. Run `edges` the same way. It checks the window while each edge is still held.
 
 For the portability checks, start with a fresh `notes-portable` directory containing the same test marker. Put a sample PNG in `fixtures/Screen Shot 14.51.png`. Run `portable` and `quit`, then move `notes-portable` to `notes-moved folder` and move `fixtures` out of the way. Relaunch with `CHUM_DIR` set to the new location and run `moved` and `quit` with the new PID. This checks that both notes still preview files after the original paths stop existing.
 

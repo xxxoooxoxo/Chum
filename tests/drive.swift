@@ -254,11 +254,10 @@ func setting(_ key: String) -> Int? {
     guard let data = try? Data(contentsOf: file), let all = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
     return all[key] as? Int
 }
-/// Drags the bottom edge of the window by `by` points, as someone would.
-func dragEdge(_ by: CGFloat) throws {
+/// Takes hold of the window at a point and moves it, as someone would. `held` runs before letting go.
+func pull(_ at: (CGRect) -> CGPoint, _ dx: CGFloat, _ dy: CGFloat, held: () throws -> Void = {}) throws {
     try guardFocus()
-    let f = try frame()
-    var pt = CGPoint(x: f.minX + 200, y: f.maxY - 1)
+    var pt = at(try frame())
     func send(_ type: CGEventType) {
         CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
         settle(0.03)
@@ -266,10 +265,16 @@ func dragEdge(_ by: CGFloat) throws {
     send(.mouseMoved)
     settle(0.2)
     send(.leftMouseDown)
-    for _ in 0..<12 { pt.y += by / 12; send(.leftMouseDragged) }
+    for _ in 0..<12 { pt.x += dx / 12; pt.y += dy / 12; send(.leftMouseDragged) }
+    settle(0.25)
+    var stop: Error?
+    do { try held() } catch { stop = error }
     send(.leftMouseUp)
-    settle(0.5)
+    settle(0.4)
+    if let stop { throw stop }
 }
+/// Drags the bottom edge of the window by `by` points.
+func dragEdge(_ by: CGFloat) throws { try pull({ CGPoint(x: $0.minX + 200, y: $0.maxY - 1) }, 0, by) }
 /// Sizes the window from outside, as a window manager does.
 func manage(_ size: CGSize) throws {
     guard let ws = attribute(AXUIElementCreateApplication(pid), kAXWindowsAttribute) as? [AXUIElement], let w = ws.first else { throw Stop.failed("No window to size") }
@@ -305,6 +310,56 @@ func resizing() throws {
     try dragEdge(300 - (try frame().height))
     try press(0, [], 0.6)
     try expect("a window made shorter than its note stays short", try stays(300))
+}
+
+/// Everything here is checked while the edge is still held, because that's when it matters.
+func edges() throws {
+    func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) < 2 }
+    // macOS remembers the window's width between runs, so start from a known one.
+    try manage(CGSize(width: 600, height: try frame().height))
+    try press(125, .maskCommand)
+    try setBoard([String(repeating: "Words that wrap to the width of the window. ", count: 14) as NSString])
+    try paste()
+    let a = try frame()
+    var b = a
+    try pull({ CGPoint(x: $0.maxX - 1, y: $0.midY) }, -170, 0) {
+        b = try frame()
+        try expect("the side follows the pointer", near(b.width, a.width - 170) && near(b.minX, a.minX))
+        try expect("the note wraps again before the side is let go", b.height > a.height + 40)
+    }
+    try expect("nothing changes on letting go", try frame() == b)
+    try pull({ CGPoint(x: $0.maxX - 1, y: $0.midY) }, 170, 0) {
+        try expect("and it gives the height back on the way out", near(try frame().width, a.width) && near(try frame().height, a.height))
+    }
+    try pull({ CGPoint(x: $0.minX + 1, y: $0.midY) }, 90, 0) {
+        b = try frame()
+        try expect("the left side moves and the right one stays", near(b.width, a.width - 90) && near(b.maxX, a.maxX))
+    }
+    try pull({ CGPoint(x: $0.midX, y: $0.maxY - 1) }, 0, 140) {
+        let c = try frame()
+        try expect("the bottom moves and the top stays", near(c.height, b.height + 140) && near(c.minY, b.minY))
+    }
+    b = try frame()
+    try pull({ CGPoint(x: $0.midX, y: $0.minY + 1) }, 0, -40) {
+        let c = try frame()
+        try expect("the top moves and the bottom stays", near(c.height, b.height + 40) && near(c.maxY, b.maxY))
+    }
+    b = try frame()
+    try pull({ CGPoint(x: $0.maxX - 2, y: $0.maxY - 2) }, 60, 50) {
+        let c = try frame()
+        try expect("a corner moves both ways", near(c.width, b.width + 60) && near(c.height, b.height + 50) && near(c.minX, b.minX) && near(c.minY, b.minY))
+    }
+    b = try frame()
+    try press(0, [], 0.6)
+    try expect("typing keeps the height it was dragged to", near(try frame().height, b.height) && read().hasSuffix("a"))
+    try pull({ CGPoint(x: $0.maxX - 1, y: $0.midY) }, -700, 0) {
+        let c = try frame()
+        try expect("it stops at the narrowest width", near(c.width, 340) && near(c.minX, b.minX))
+    }
+    let before = read()
+    try click(120, 100)
+    try press(11, [], 0.6)
+    try expect("clicks go to the note again afterwards", read() != before && read().count == before.count + 1)
 }
 
 func views() throws {
@@ -671,6 +726,7 @@ func drive() throws {
         case "basic": try basic()
         case "views": try views()
         case "resizing": try resizing()
+        case "edges": try edges()
         case "preview": try previews()
         case "picker": try picker()
         case "menu": try contextMenu()

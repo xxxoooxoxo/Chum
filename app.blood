@@ -1322,7 +1322,8 @@ priv fn apply(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             s.over = true
             if text != s.over_text {
                 s.over_text = text
-                let _ = ui.WindowHost.set_cursor(s.host, if text { CURSOR_TEXT } else { CURSOR_ARROW })
+                // An edge being dragged has a pointer of its own.
+                if chum.Mac.live_resizing() == 0 { let _ = ui.WindowHost.set_cursor(s.host, if text { CURSOR_TEXT } else { CURSOR_ARROW }) }
             }
             return
         }
@@ -1340,6 +1341,9 @@ priv fn apply(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             let back = info.focused && !s.focused
             if s.focused && !info.focused { s.save(); s.remember() }
             let sized = info.w != s.w || info.h != s.h
+            // Someone holding the edge decides the height, and the words around it stay in view.
+            if chum.Mac.live_resizing() == 2 { s.managed = false }
+            if info.w != s.w { s.hold() }
             s.full = chum.Mac.full_screen() == 1
             s.w = info.w
             s.grown = false
@@ -1350,7 +1354,7 @@ priv fn apply(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             s.lay()
             let (lo, hi) = s.limits(s.metrics(), s.laid.page.rows.len())
             s.scroll = std.f32.max(lo, std.f32.min(hi, s.scroll))
-            if s.mode is .Split { s.follow = .Source }
+            if s.mode is .Split && s.follow is .None { s.follow = .Source }
             // The caret's place depends on the window's height.
             if sized && !(s.focus is .Off) { s.reveal(false) }
         }
@@ -1418,11 +1422,11 @@ pub fn after_turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { 
     }
     let changed = s.typeset()
     if s.sync_files() || changed { r.invalidate(ui.app.MAIN); r.wake_now() }
-    if chum.Mac.live_resizing() == 0 && !s.full {
+    let chosen = chum.Mac.chosen_height()
+    if chosen > 0.0 && !s.full { s.choose_height(chosen) }
+    if chum.Mac.live_resizing() < 2 && !s.full {
         let most = chum.Mac.max_height()
         if most > 0.0 { s.max_h = most }
-        let chosen = chum.Mac.chosen_height()
-        if chosen > 0.0 { s.choose_height(chosen) }
         let want = s.want_h()
         if std.f32.abs(want - s.asked) >= 1.0 {
             s.asked = want

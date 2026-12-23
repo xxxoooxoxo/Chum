@@ -294,3 +294,32 @@ test "focus mode holds the caret in one place on the rendered page, through Retu
         }
     }
 }
+
+test "a long note keeps up, and keeps its place, while an edge is dragged" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-drag")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let long: str = ""
+        for _ in 0..60 { long.push(TOUR); long.push("\n\n") }
+        for mode in [0u64, 2, 1] {
+            let g = preview_rig(long, 1000, mode, 0, tmp.path())?
+            g.s.choose_height(640.0)
+            run_for(mut g, 60)
+            let sink = ui.Cmds.new<Msg>()
+            on(mut g.s, .Scroll { x: 20.0, dy: 9000.0 }, mut sink)
+            let leaf = mode == 2
+            let y = g.s.share(leaf) * g.s.view_h()
+            let before = g.s.point_at(leaf, (if leaf { g.s.read } else { g.s.scroll }) + y - TOP).line
+            let t = std.time.Timer.start()
+            for i in 0..60u64 { on(mut g.s, .Window { info: ui.WindowInfo { w: 1000.0 - i.to_f32() * 6.0, h: g.s.h, focused: true } }, mut sink) }
+            let each = t.elapsed_ns() / 60_000
+            std.sys.Stdio.eprintln("${long.len() / 1000} KB, view $mode: $each us for each step of a drag")
+            assert each < 40_000
+            // Every step wraps the note again, and what was being read is still there.
+            assert g.s.w == 646.0
+            let after = g.s.point_at(leaf, (if leaf { g.s.read } else { g.s.scroll }) + g.s.share(leaf) * g.s.view_h() - TOP).line
+            assert after + 3 >= before && after <= before + 3
+            g.r.close()
+        }
+    }
+}

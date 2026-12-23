@@ -35,7 +35,7 @@ pub extern service Mac {
     /// 1 from when the window starts to fill the screen until it's done coming back.
     fn full_screen() -> u32 = "chum_mac_full_screen"
     fn toggle_full_screen() = "chum_mac_toggle_full_screen"
-    /// 1 while someone is dragging the window's edge.
+    /// While someone is dragging the window's edge, 2 if that can change its height and 1 if not.
     fn live_resizing() -> u32 = "chum_mac_live_resizing"
     /// Shows or hides the red, yellow and green buttons.
     fn lights(on: u32) = "chum_mac_lights"

@@ -12,6 +12,7 @@ static uint32_t g_sizing = 0;
 static double g_height = 0;
 static float g_chosen = 0;
 static void size_window(NSWindow *w, NSRect frame);
+static void watch_edges(NSWindow *note);
 
 // Hides the app, which hands the keyboard back to whichever app had it before.
 void chum_mac_hide(void) { [NSApp hide:nil]; }
@@ -186,6 +187,7 @@ void chum_mac_watch_right_clicks(uint64_t host) {
     g_host = host;
     NSWindow *note = note_window();
     watch_full_screen(note);
+    watch_edges(note);
     chum_install_drops(note, host);
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown handler:^NSEvent *(NSEvent *e) {
         if (e.window != note || note.attachedSheet) return e;
@@ -331,7 +333,81 @@ float chum_mac_widen(float width, float hold) {
     }
 }
 
-uint32_t chum_mac_live_resizing(void) { return note_window().inLiveResize ? 1u : 0u; }
+// Dragging an edge. macOS runs a loop of its own until the edge is let go, and nothing else in Chum
+// gets a turn, so the note couldn't be laid out again until then. As soon as that loop starts, this
+// ends it and moves the edge from the ordinary events instead, so every step is drawn.
+enum { EDGE_TOP = 1, EDGE_LEFT = 2, EDGE_BOTTOM = 4, EDGE_RIGHT = 8 };
+static uint32_t g_edges = 0;
+static NSPoint g_grab;
+static NSRect g_from;
+
+// How near a corner the pointer has to be to move both of its edges.
+static const CGFloat CORNER = 16.0;
+
+static uint32_t edges_at(NSPoint p, NSRect f) {
+    CGFloat left = fabs(p.x - NSMinX(f)), right = fabs(p.x - NSMaxX(f));
+    CGFloat top = fabs(p.y - NSMaxY(f)), bottom = fabs(p.y - NSMinY(f));
+    uint32_t across = left < right ? EDGE_LEFT : EDGE_RIGHT, down = top < bottom ? EDGE_TOP : EDGE_BOTTOM;
+    CGFloat x = MIN(left, right), y = MIN(top, bottom);
+    if (x <= CORNER && y <= CORNER) return across | down;
+    return x < y ? across : down;
+}
+
+static void move_edges(NSWindow *w) {
+    NSPoint p = NSEvent.mouseLocation;
+    CGFloat dx = p.x - g_grab.x, dy = p.y - g_grab.y;
+    NSSize least = w.contentMinSize;
+    NSRect room = (w.screen ?: NSScreen.mainScreen).visibleFrame;
+    // An edge that isn't held can still move, as the window follows the note's height.
+    NSRect f = w.frame;
+    if (g_edges & (EDGE_LEFT | EDGE_RIGHT)) {
+        f.size.width = MAX(least.width, round(g_from.size.width + (g_edges & EDGE_LEFT ? -dx : dx)));
+        f.origin.x = g_edges & EDGE_LEFT ? NSMaxX(g_from) - f.size.width : NSMinX(g_from);
+    }
+    if (g_edges & (EDGE_TOP | EDGE_BOTTOM)) {
+        f.size.height = MAX(least.height, round(g_from.size.height + (g_edges & EDGE_TOP ? dy : -dy)));
+        // The title bar can't go under the menu bar.
+        if (g_edges & EDGE_TOP) f.size.height = MIN(f.size.height, NSMaxY(room) - NSMinY(g_from));
+        f.origin.y = g_edges & EDGE_TOP ? NSMinY(g_from) : NSMaxY(g_from) - f.size.height;
+    }
+    if (!NSEqualRects(f, w.frame)) [w setFrame:f display:YES];
+    // Their names and bits match the ones here.
+    [[NSCursor frameResizeCursorFromPosition:(NSCursorFrameResizePosition)g_edges
+        inDirections:NSCursorFrameResizeDirectionsAll] set];
+}
+
+static void watch_edges(NSWindow *note) {
+    if (!note) return;
+    [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillStartLiveResizeNotification object:note queue:nil
+        usingBlock:^(NSNotification *n) {
+        (void)n;
+        // Option and Shift resize in ways of their own, which are left to macOS.
+        if (g_full || !(NSEvent.pressedMouseButtons & 1u)
+            || (NSEvent.modifierFlags & (NSEventModifierFlagOption | NSEventModifierFlagShift))) return;
+        NSEvent *e = NSApp.currentEvent;
+        g_from = note.frame;
+        g_edges = edges_at(g_grab, g_from);
+        NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:e.locationInWindow modifierFlags:0
+            timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:note.windowNumber context:nil
+            eventNumber:e.eventNumber clickCount:1 pressure:0];
+        [NSApp postEvent:up atStart:YES];
+    }];
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp | NSEventMaskMouseMoved
+        handler:^NSEvent *(NSEvent *e) {
+        // The loop starts once the pointer moves, so remember where it was pressed.
+        if (e.type == NSEventTypeLeftMouseDown) { g_edges = 0; g_grab = NSEvent.mouseLocation; return e; }
+        if (!g_edges) return e;
+        if (e.type == NSEventTypeLeftMouseDragged) { move_edges(note); return nil; }
+        g_edges = 0;
+        [NSCursor.arrowCursor set];
+        return e.type == NSEventTypeLeftMouseUp ? nil : e;
+    }];
+}
+
+uint32_t chum_mac_live_resizing(void) {
+    if (note_window().inLiveResize || (g_edges & (EDGE_TOP | EDGE_BOTTOM))) return 2;
+    return g_edges ? 1u : 0u;
+}
 
 // Shows or hides the red, yellow and green buttons.
 void chum_mac_lights(uint32_t on) {
