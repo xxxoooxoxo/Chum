@@ -27,6 +27,8 @@ Press **⌘R** to see the note rendered, and **⌘R** again to go back to the Ma
 
 - **⇧⌘R** switches between the rendered page by itself and the rendered page beside the Markdown. The footer shows which one is on. A narrow window widens to fit both pages and goes back to its old width afterward.
 - You can type on the rendered page. The marks around a word, such as `**`, appear while the caret touches them. Tables and rules show their Markdown while the caret is in them. The file stays plain Markdown.
+- Focus mode (**⌘D**) works on the rendered page too. It holds the line you're typing on in one place and dims the rest.
+- Every empty line you type keeps its space on the rendered page.
 - To make a heading, list item or quote plain on the rendered page, press Backspace at its start.
 - To open a link on the rendered page, hold **⌘** and click it. Chum opens only web and mail addresses.
 - To change the theme, click its name in the footer, or press ⌘K and choose **Preview Theme…**. The themes are Sans, Serif, Mono, Duo, Quattro and GitHub. They follow iA Writer's preview templates and the Mac's light or dark appearance.

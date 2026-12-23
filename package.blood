@@ -1,7 +1,7 @@
 /// Chum: a quiet Markdown notes window. Notes are plain `.md` files.
 Package {
     name: "chum"
-    version: "0.5.0"
+    version: "0.5.1"
     entry: "chum.main"
     ffi: Ffi {
         symbols: ["chum_mac_*"]

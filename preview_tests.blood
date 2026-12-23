@@ -245,3 +245,52 @@ test "a long note stays quick to type in on the rendered page" {
         g.r.close()
     }
 }
+
+/// How far down the window the middle of the caret's row is.
+priv fn caret_middle(g: Rig) -> f32 {
+    let at = g.s.spot(g.s.buf.at)
+    at.y + at.h / 2.0
+}
+
+test "focus mode holds the caret in one place on the rendered page, through Return and typing" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-centre")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for mode in [2u64, 1] {
+            let g = preview_rig("awdawd\n\nawd\naw\nd\nwad\n\nawd\n\nwhats *up*", 1200, mode, 0, tmp.path())?
+            g.s.choose_height(900.0)
+            g.s.inside = mode == 1
+            g.s.run(.Focus)
+            run_for(mut g, 700)
+            assert g.s.rendered() && g.s.focus is .Sentence
+            let home = 900.0 * 0.45
+            assert std.f32.abs(caret_middle(g) - home) < 1.0
+            for _ in 0..5 {
+                write(g, "\n")
+                run_for(mut g, 30)
+                assert std.f32.abs(caret_middle(g) - home) < 1.0
+            }
+            if mode == 2 { run_for(mut g, 500); shot(g, "30-focus-return") }
+            let read = g.s.read
+            write(g, "typing")
+            run_for(mut g, 60)
+            // Nothing moves when words take the place of the empty line.
+            assert g.s.read == read && std.f32.abs(caret_middle(g) - home) < 1.0
+            if mode == 2 { run_for(mut g, 500); shot(g, "31-focus-typing") }
+            // The top of the note comes to the same place.
+            key(g, 0xF700, 1)
+            run_for(mut g, 60)
+            assert std.f32.abs(caret_middle(g) - home) < 1.0 && g.s.read < 0.0
+            // The wheel can still look around, and turning focus off puts the page back.
+            post(g, ui.engine.EV_MOVE, 0, 1000 * 16, 300 * 16)
+            post(g, ui.engine.EV_SCROLL, 0, 0, -100 * 16)
+            run_for(mut g, 40)
+            assert std.f32.abs(caret_middle(g) - home) > 50.0
+            key(g, 'd', 1)
+            key(g, 'd', 1)
+            run_for(mut g, 60)
+            assert g.s.focus is .Off && g.s.read == 0.0
+            g.r.close()
+        }
+    }
+}

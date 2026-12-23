@@ -116,23 +116,30 @@ fn State.typeset(mut s: State) -> bool needs { ui.WindowHost } {
     let heights = s.file_heights(width)
     s.leaf.rows = s.leaf.sheet.rows(width, heights)
     if first > 0 { s.read += s.leaf.rows.places[first].top - before }
-    s.read = std.f32.max(0.0, std.f32.min(s.read_max(), s.read))
+    s.read_to(s.read)
     true
 }
 
 // Scrolling
 
-/// The furthest the rendered page scrolls.
-fn State.read_max(s: State) -> f32 {
+/// How far the rendered page scrolls. Focus mode goes past both ends, to hold the caret in one place.
+fn State.read_limits(s: State) -> (f32, f32) {
     let tall = TOP + s.leaf.rows.tall
     let h = s.view_h()
-    if tall + FOOT <= h { 0.0 } else { tall - h * 0.5 }
+    let max = if tall + FOOT <= h { 0.0 } else { tall - h * 0.5 }
+    if s.focus is .Off { (0.0, max) } else { (TOP - h * 0.45, std.f32.max(max, tall - h * 0.45)) }
+}
+
+/// Scrolls the rendered page to `y`, or as near as it goes.
+fn State.read_to(mut s: State, y: f32) {
+    let (lo, hi) = s.read_limits()
+    s.read = std.f32.round(std.f32.max(lo, std.f32.min(hi, y)))
 }
 
 /// How far through its scrolling a page is, from 0 to 1.
 fn State.share(s: State, leaf: bool) -> f32 {
     let (_, hi) = s.limits(s.metrics(), s.laid.page.rows.len())
-    let max = if leaf { s.read_max() } else { hi }
+    let max = if leaf { s.read_limits().1 } else { hi }
     if max > 0.0 { std.f32.max(0.0, std.f32.min(1.0, (if leaf { s.read } else { s.scroll }) / max)) } else { 0.0 }
 }
 
@@ -163,7 +170,7 @@ fn State.point_at(s: State, leaf: bool, y: f32) -> Point {
 priv fn State.bring(mut s: State, leaf: bool, p: Point, y: f32) {
     let top = s.line_top(leaf, p.line)
     let to = std.f32.round(TOP + top + (s.line_top(leaf, p.line + 1) - top) * p.part + p.past - y)
-    if leaf { s.read = std.f32.max(0.0, std.f32.min(s.read_max(), to)); return }
+    if leaf { s.read_to(to); return }
     let (lo, hi) = s.limits(s.metrics(), s.laid.page.rows.len())
     s.scroll = std.f32.max(lo, std.f32.min(hi, to))
 }
@@ -200,10 +207,12 @@ fn State.catch_up(mut s: State) needs { ui.WindowHost } {
                 let room = std.f32.round(s.size * 1.65)
                 let y = at.y + s.read
                 let next = s.read
-                if at.y < BAR + room { next = y - BAR - room }
+                let was = s.read
+                if !(s.focus is .Off) && s.drag is .None { next = y + at.h * 0.5 - s.view_h() * 0.45 }
+                else if at.y < BAR + room { next = y - BAR - room }
                 else if at.y + at.h > s.view_h() - FOOT - room { next = std.f32.min(y - BAR, y + at.h + room + FOOT - s.view_h()) }
-                next = std.f32.round(std.f32.max(0.0, std.f32.min(s.read_max(), next)))
-                if next != s.read { s.glide = ease; s.read = next }
+                s.read_to(next)
+                if s.read != was { s.glide = ease }
                 at = s.spot(s.buf.at)
             }
             if s.mode is .Split { s.align(s.inside, at.y) }

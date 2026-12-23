@@ -534,9 +534,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                         v.stack("read", ui.Box { w: .Fixed(at.read), h: .Fill, style: sheet }) { mut v =>
                             let h = v.height()
                             if s.leaf.rows.width == at.read {
-                                paint_leaf(s, mut v, s.leaf.rows, h, leaf, read, caret)
+                                paint_leaf(s, mut v, s.leaf.rows, h, leaf, read, caret, dimmed)
                             } else {
-                                paint_leaf(s, mut v, s.leaf.sheet.rows(at.read, s.file_heights(at.read)), h, leaf, read, caret)
+                                paint_leaf(s, mut v, s.leaf.sheet.rows(at.read, s.file_heights(at.read)), h, leaf, read, caret, dimmed)
                             }
                             draw_edges(mut v, leaf)
                         }
@@ -625,7 +625,8 @@ priv fn draw_frame(s: State, mut v: ui.View<Msg>, c: Palette, chrome: f32) {
                 text_button(mut v, "theme", s.theme.name(), c, .Run { cmd: .Open { panel: .Themes } })
                 if s.page_w() >= 420.0 { text_button(mut v, "beside", if s.mode is .Split { "Split" } else { "Full" }, c, .Run { cmd: .Beside }) }
             }
-            if !(s.mode is .Read) {
+            // A narrow rendered page has room for its theme or this, and Command-D still works.
+            if !(s.mode is .Read) || s.page_w() >= 480.0 {
                 let mode = if s.page_w() < 380.0 { "Focus" } else { match s.focus { .Off => "Focus", .Sentence => "Sentence", .Paragraph => "Paragraph" } }
                 text_button(mut v, "focus", mode, c, .Run { cmd: .Focus })
             }

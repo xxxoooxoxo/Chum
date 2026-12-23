@@ -48,7 +48,7 @@ priv fn paint_bullet(mut v: ui.View<Msg>, bullet: chum.sheet.Bullet, look: chum.
     }
 }
 
-priv fn paint_leaf(s: State, mut v: ui.View<Msg>, r: chum.sheet.Rows, h: f32, c: Palette, scroll: f32, caret: f32) {
+priv fn paint_leaf(s: State, mut v: ui.View<Msg>, r: chum.sheet.Rows, h: f32, c: Palette, scroll: f32, caret: f32, dimmed: f32) {
     let sheet = s.leaf.sheet
     if sheet.lines.is_empty() { return }
     let look = s.theme.look()
@@ -58,6 +58,10 @@ priv fn paint_leaf(s: State, mut v: ui.View<Msg>, r: chum.sheet.Rows, h: f32, c:
     let top = TOP - scroll
     let rule = rgb(inks.rule)
     let active = s.rendered()
+    let at = s.buf.at + (if s.compose.is_empty() { 0 } else { std.num.min(s.compose_at, s.compose.len()) })
+    // Focus mode dims everything outside this.
+    let dim = if active { dimmed } else { 0.0 }
+    let on = if dim > 0.0 { lit(s, sheet.text, at) } else { chum.edit.Span { lo: 0, hi: sheet.text.len() } }
     let sel = s.buf.selection()
     let select = if s.focused { c.select } else { c.pick }
     let current = s.compose.is_empty() && s.leaf.rev == s.buf.rev
@@ -80,20 +84,21 @@ priv fn paint_leaf(s: State, mut v: ui.View<Msg>, r: chum.sheet.Rows, h: f32, c:
         let l = sheet.lines[i]
         let start = l.plan.start
         let place = r.places[i]
+        let away = if on.hi < start || on.lo > l.plan.end { dim } else { 0.0 }
         if l.plan.kind is .Rule && !l.plan.raw {
             let tall = std.f32.max(1.0, std.f32.round(look.rule_h * em))
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, std.f32.round(top + place.top + (place.h - tall) / 2.0), r.col, tall), fill: rule })
         }
         if l.plan.kind is .File {
             if leaf_file(s, r, i) is .Some(card) {
-                let on = sel.lo < l.plan.end && sel.hi > start
-                if card.photo == 0.0 { paint_card(s, mut v, card, leaf_geo(r), c, top + place.top, on, 0.0) }
-                else { paint_picture(s, mut v, card, left, top + place.top, on, c) }
+                let chosen = sel.lo < l.plan.end && sel.hi > start
+                if card.photo == 0.0 { paint_card(s, mut v, card, leaf_geo(r), c, top + place.top, chosen, away) }
+                else { paint_picture(s, mut v, card, left, top + place.top, chosen, c) }
             }
             continue
         }
         let row = place.row
-        if !(l.plan.bullet is .None) { paint_bullet(mut v, l.plan.bullet, look, s.theme, left + r.rows[row].x, top + r.rows[row].y, r.rows[row].h, em, c) }
+        if !(l.plan.bullet is .None) { paint_bullet(mut v, l.plan.bullet, look, s.theme, left + r.rows[row].x, top + r.rows[row].y, r.rows[row].h, em, Palette { text: c.text.mix_srgb(c.dim, away), quiet: c.quiet.mix_srgb(c.dim, away), ..c }) }
         while row < r.rows.len() && r.rows[row].line == i {
             let k = r.rows[row]
             let here = row
@@ -111,7 +116,7 @@ priv fn paint_leaf(s: State, mut v: ui.View<Msg>, r: chum.sheet.Rows, h: f32, c:
                 if active {
                     for t in s.typos {
                         if s.buf.is_typing() && t.lo <= s.buf.at && s.buf.at <= t.hi { continue }
-                        if across(r, sheet, here, t.lo, t.hi) is .Some(a) { paint_dots(mut v, left + a.0, y + k.h * 0.5 + l.size * 0.52, a.1, c.typo) }
+                        if across(r, sheet, here, t.lo, t.hi) is .Some(a) { paint_dots(mut v, left + a.0, y + k.h * 0.5 + l.size * 0.52, a.1, c.typo.with_alpha(if t.lo >= on.lo && t.hi <= on.hi { 1.0 } else { 1.0 - dim * 0.65 })) }
                     }
                 }
             } else if active && across(r, sheet, here, s.buf.at, s.buf.at + s.compose.len()) is .Some(a) {
@@ -124,7 +129,7 @@ priv fn paint_leaf(s: State, mut v: ui.View<Msg>, r: chum.sheet.Rows, h: f32, c:
                 let x = left + a.0
                 let text: view str = sheet.text[std.num.max(start + run.lo, k.lo)..std.num.min(start + run.hi, k.hi)]
                 if run.emoji {
-                    emoji.push(Emoji { text: text.to_owned(), at: ui.Rect.new(x, y, a.1, k.h), size: run.size * 1.1, alpha: if (run.bits & chum.sheet.QUIET) != 0 { 0.5 } else { 1.0 } })
+                    emoji.push(Emoji { text: text.to_owned(), at: ui.Rect.new(x, y, a.1, k.h), size: run.size * 1.1, alpha: (if (run.bits & chum.sheet.QUIET) != 0 { 0.5 } else { 1.0 }) * (if start + run.lo >= on.lo && start + run.lo < on.hi { 1.0 } else { 1.0 - dim * 0.7 }) })
                     continue
                 }
                 if (run.bits & chum.sheet.LIT) != 0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y + 3.0, a.1, k.h - 6.0), fill: c.lit }) }
@@ -136,14 +141,26 @@ priv fn paint_leaf(s: State, mut v: ui.View<Msg>, r: chum.sheet.Rows, h: f32, c:
                 let link = (run.bits & chum.sheet.LINK) != 0
                 let muted = l.plan.kind is .Quote && look.grid
                 let ink = if (run.bits & chum.sheet.QUIET) != 0 || muted { c.quiet } else if link { rgb(inks.link) } else { c.text }
-                // Faces of different sizes share the line's baseline.
-                let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(x, y + l.rise - run.rise, a.1 + em, k.h), color: ink, font: ui.Font.sized(run.size, run.face) })
                 let base = y + k.h / 2.0 + l.rise
-                // A line under words stops at the last one, not at the space the row wraps on.
-                let end = std.num.min(start + run.hi, k.hi)
-                let wide = if !k.last && end == k.hi && sheet.text.byte(end - 1) == ' ' { r.x_at(sheet, here, end - 1) - a.0 } else { a.1 }
-                if link && look.underline { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, std.f32.round(base + run.size * 0.14), wide, 1.0), fill: ink }) }
-                if (run.bits & chum.sheet.STRIKE) != 0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, std.f32.round(base - run.size * 0.28), wide, 1.0), fill: ink }) }
+                // Split where focus begins and ends.
+                let lo = std.num.max(start + run.lo, k.lo)
+                let hi = std.num.min(start + run.hi, k.hi)
+                let from = std.num.clamp(on.lo, lo, hi)
+                let to = std.num.clamp(on.hi, from, hi)
+                let ends: [u64; 4] = [lo, from, to, hi]
+                for p in 0..3u64 {
+                    if ends[p] == ends[p + 1] { continue }
+                    let part_x = left + r.x_at(sheet, here, ends[p])
+                    let part_w = left + r.x_at(sheet, here, ends[p + 1]) - part_x
+                    let color = if p == 1 { ink } else { ink.mix_srgb(c.dim, dim) }
+                    // Faces of different sizes share the line's baseline.
+                    let _ = v.paint_text(sheet.text[ends[p]..ends[p + 1]], ui.PaintText { at: ui.Rect.new(part_x, y + l.rise - run.rise, part_w + em, k.h), color, font: ui.Font.sized(run.size, run.face) })
+                    // A line under words stops at the last one, not at the space the row wraps on.
+                    let edge = ends[p + 1]
+                    let wide = if !k.last && edge == k.hi && sheet.text.byte(edge - 1) == ' ' { left + r.x_at(sheet, here, edge - 1) - part_x } else { part_w }
+                    if link && look.underline { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(part_x, std.f32.round(base + run.size * 0.14), wide, 1.0), fill: color }) }
+                    if (run.bits & chum.sheet.STRIKE) != 0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(part_x, std.f32.round(base - run.size * 0.28), wide, 1.0), fill: color }) }
+                }
             }
         }
     }
@@ -151,7 +168,6 @@ priv fn paint_leaf(s: State, mut v: ui.View<Msg>, r: chum.sheet.Rows, h: f32, c:
         let _ = v.paint_text("Start writing", ui.PaintText { at: ui.Rect.new(left, top, em * 12.0, r.rows[0].h), color: c.dim, font: ui.Font.sized(em, s.theme.face(false, false)) })
     }
     if active && s.focused && s.page_on && !s.buf.has_selection() && caret > 0.0 {
-        let at = s.buf.at + (if s.compose.is_empty() { 0 } else { std.num.min(s.compose_at, s.compose.len()) })
         let row = r.row_at(sheet, at)
         let k = r.rows[row]
         let file = sheet.lines[k.line].plan.kind is .File
@@ -163,7 +179,8 @@ priv fn paint_leaf(s: State, mut v: ui.View<Msg>, r: chum.sheet.Rows, h: f32, c:
         if !(sheet.lines[i].plan.kind is .File) { continue }
         let .Some(card) = leaf_file(s, r, i) else { continue }
         let y = top + r.places[i].top
-        if card.photo == 0.0 { card_nodes(s, mut v, card, leaf_geo(r), c, y, 0.0) } else { picture_node(s, mut v, card, left, y) }
+        let away = if on.hi < r.rows[r.places[i].row].lo || on.lo > sheet.lines[i].plan.end { dim } else { 0.0 }
+        if card.photo == 0.0 { card_nodes(s, mut v, card, leaf_geo(r), c, y, away) } else { picture_node(s, mut v, card, left, y, 1.0 - 0.45 * away) }
     }
     emoji_nodes(mut v, emoji)
 }
@@ -185,12 +202,12 @@ priv fn paint_picture(s: State, mut v: ui.View<Msg>, card: Card, x: f32, y: f32,
     if file.texture == 0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, card.w, card.photo), fill: c.hover, radius: 3.0 }) }
 }
 
-priv fn picture_node(s: State, mut v: ui.View<Msg>, card: Card, x: f32, y: f32) {
+priv fn picture_node(s: State, mut v: ui.View<Msg>, card: Card, x: f32, y: f32, alpha: f32) {
     let file = s.files.get(card.link.name) ?? FileInfo {}
     let bottom = y + card.photo
     if file.texture == 0 || bottom <= BAR { return }
     // Insets can't be negative, so a picture scrolled off the top is lined up by its bottom edge.
-    let clip = v.style(ui.Style { radius: 3.0, clip_children: true })
+    let clip = v.style(ui.Style { radius: 3.0, clip_children: true, opacity: alpha })
     v.row_at("picture", card.row, ui.Box { w: .Hug, h: .Fixed(bottom), align: .End, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
         v.stack("crop", ui.Box { w: .Fixed(card.w), h: .Fixed(card.photo), style: clip }) { mut v =>
             v.image("image", ui.Size { w: card.w, h: card.photo }, ui.ImageId { raw: file.texture })

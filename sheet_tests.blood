@@ -101,20 +101,51 @@ test "rows fill the page in order and every place the caret can go comes back fr
     }
 }
 
-test "blank lines are the space between blocks until the caret needs them" {
+/// Where the caret is on a page: how far down, and how tall its row is.
+priv fn caret_y(text: str, at: u64, theme: chum.theme.Theme) -> f32 needs { ui.WindowHost } {
+    let s = set(text, .Some(at), theme)
+    let r = s.rows(600.0, [62.0, 62.0])
+    r.rows[r.row_at(s, at)].y
+}
+
+test "Return always moves the caret down, and typing never moves it back" {
     provide { ui.WindowHost } {
-        let text = "one\n\n\n\ntwo\n\n"
-        let away = set(text, .None, .Sans).rows(600.0, [])
-        assert away.places[4].top - away.places[0].h == 27.0
-        // Three blank lines with the caret in them get three lines, 26 points each.
-        let here = set(text, .Some(5), .Sans).rows(600.0, [])
-        assert here.places[4].top - here.places[0].h == 78.0
+        for theme in chum.theme.ALL {
+            for before in ["one", "# Title", "## Part", "### Bit", "- item", "> quote", "```\ncode\n```", "---", "| a |\n| - |", "[Map](Attachments/map.pdf)", ""] {
+                for after in ["", "\n\nnext", "\nnext", "\n\n## Next", "\n\n- next"] {
+                    let last = -1.0f32
+                    for n in 1..6u64 {
+                        let text: str = before.clone()
+                        for _ in 0..n { text.push("\n") }
+                        let at = text.len()
+                        let blank = caret_y("$text$after", at, theme)
+                        assert blank > last
+                        last = blank
+                        // The first letter lands exactly where the caret was.
+                        assert caret_y("${text}a$after", at + 1, theme) == blank
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "blank lines keep their room when the caret leaves" {
+    provide { ui.WindowHost } {
+        for n in 1..6u64 {
+            let text: str = "one"
+            for _ in 0..n { text.push("\n") }
+            text.push("\ntwo")
+            let away = set(text, .None, .Sans).rows(600.0, [])
+            for at in 4..4 + n {
+                let here = set(text, .Some(at), .Sans).rows(600.0, [])
+                assert std.f32.abs(here.places[n + 1].top - away.places[n + 1].top) <= 3.0
+            }
+        }
+        // One blank line is still the theme's own space between paragraphs.
+        assert set("one\n\ntwo", .None, .Sans).rows(600.0, []).places[2].top == 53.0
         // The end of the note always has somewhere to type.
-        assert away.places[5].h == 26.0 && away.places[6].h == 26.0
-        // One blank line is already as tall as a line, so nothing moves when the caret arrives.
-        let a = set("one\n\ntwo", .None, .Sans).rows(600.0, [])
-        let b = set("one\n\ntwo", .Some(4), .Sans).rows(600.0, [])
-        assert a.places[2].top == b.places[2].top
+        assert set("one\n\n", .None, .Sans).rows(600.0, []).places[2].h == 26.0
     }
 }
 

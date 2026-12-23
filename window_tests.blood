@@ -336,7 +336,7 @@ test "a height someone picks stays put while they type, and only grows" {
         assert g.s.h == 900.0
         // Fit Window to Note goes back to following the note.
         g.s.run(.Fit)
-        run_for(mut g, 60)
+        run_for(mut g, 250)
         assert g.s.hugs() && g.s.h == g.s.need_h()
         g.r.close()
     }

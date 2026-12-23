@@ -369,7 +369,7 @@ fn State.need_h(s: State) -> f32 {
     let tall: f32 = if s.mode is .Read { 0.0 } else { row_y(s.laid.cards, line, s.laid.page.rows.len()) }
     if !(s.mode is .Write) { tall = std.f32.max(tall, s.leaf.rows.tall) }
     let h = std.f32.max(std.f32.max(MIN_H, s.side_h()), TOP + tall + line + FOOT)
-    if !(s.focus is .Off) && !(s.mode is .Read) { h = std.f32.max(h, FOCUS_H) }
+    if !(s.focus is .Off) { h = std.f32.max(h, FOCUS_H) }
     std.f32.min(h, s.max_h)
 }
 
@@ -731,7 +731,7 @@ priv fn State.load(mut s: State, path: str, move text: str) {
     // Show the top of the note; the caret waits at the end, and typing goes to it.
     s.scroll = 0.0
     s.read = 0.0
-    if !(s.focus is .Off) && !s.rendered() { s.reveal(false) }
+    if !(s.focus is .Off) { s.reveal(false) }
 }
 
 priv fn State.new_note(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
@@ -903,6 +903,7 @@ pub fn State.measure(mut s: State) needs { ui.WindowHost } {
     s.typeset()
     s.h = s.want_h()
     s.first = ui.app.Size { w: s.w, h: s.h }
+    if !(s.focus is .Off) { s.reveal(false); s.catch_up() }
 }
 
 /// Picks up a change another app made to the open note, unless there are edits here to keep.
@@ -1330,7 +1331,7 @@ priv fn apply(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             let (lo, hi) = s.limits(g, s.laid.page.rows.len())
             let leaf = s.on_leaf(x)
             s.glide = false
-            if leaf { s.read = std.f32.max(0.0, std.f32.min(s.read_max(), s.read + dy)) } else { s.scroll = std.f32.max(lo, std.f32.min(hi, s.scroll + dy)) }
+            if leaf { s.read_to(s.read + dy) } else { s.scroll = std.f32.max(lo, std.f32.min(hi, s.scroll + dy)) }
             // Two pages side by side stay on the same part of the note.
             if s.mode is .Split { s.align(leaf, s.share(leaf) * g.h) }
             return
@@ -1338,6 +1339,7 @@ priv fn apply(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         .Window { info } => {
             let back = info.focused && !s.focused
             if s.focused && !info.focused { s.save(); s.remember() }
+            let sized = info.w != s.w || info.h != s.h
             s.full = chum.Mac.full_screen() == 1
             s.w = info.w
             s.grown = false
@@ -1349,6 +1351,8 @@ priv fn apply(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             let (lo, hi) = s.limits(s.metrics(), s.laid.page.rows.len())
             s.scroll = std.f32.max(lo, std.f32.min(hi, s.scroll))
             if s.mode is .Split { s.follow = .Source }
+            // The caret's place depends on the window's height.
+            if sized && !(s.focus is .Off) { s.reveal(false) }
         }
         .Query { text } => {
             s.query = text.clone()

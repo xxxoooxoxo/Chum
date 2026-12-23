@@ -503,8 +503,8 @@ priv fn wrap(s: Sheet, i: u64, lo: u64, hi: u64, x: f32, w: f32, y: f32, h: f32,
 
 priv fn slot(level: u64) -> u64 { std.num.min(level, 3) - 1 }
 
-/// The space between two neighbouring blocks, in ems. `apart` is whether blank lines separate them.
-priv fn gap(look: chum.theme.Look, a: Plan, b: Plan, apart: bool) -> f32 {
+/// The space a theme puts between two blocks, in ems.
+priv fn gap(look: chum.theme.Look, a: Plan, b: Plan) -> f32 {
     let ems = look.gap
     if b.kind is .Heading { level } {
         ems = look.above[slot(level)]
@@ -515,14 +515,25 @@ priv fn gap(look: chum.theme.Look, a: Plan, b: Plan, apart: bool) -> f32 {
         ems = look.below[slot(level)]
     } else if a.kind is .Rule || b.kind is .Rule {
         ems = look.rule_gap
-    } else if !apart {
-        if a.depth > 0 && b.depth > 0 { ems = if b.bullet is .None { 0.0 } else { look.tight } }
-        else if a.depth == 0 && b.depth == 0 && a.kind == b.kind && a.kind is .Text | .Quote { ems = 0.0 }
     }
     // A rule takes up a whole line, so it can be edited without anything moving.
     if a.kind is .Rule || b.kind is .Rule { ems -= look.line / 2.0 }
     std.f32.max(0.0, ems)
 }
+
+/// The space between two blocks with `blanks` empty lines between them, in ems. Each empty line adds
+/// some, so Return always moves the caret down.
+priv fn space(look: chum.theme.Look, a: Plan, b: Plan, blanks: u64) -> f32 {
+    let full = gap(look, a, b)
+    if blanks > 0 { return std.f32.max(full, look.line / 2.0) + (blanks - 1).to_f32() * (look.gap + look.line) / 2.0 }
+    // Lines of words sit right under each other, as they do in the Markdown.
+    if a.kind is .Text | .Quote && b.kind is .Text | .Quote { return if a.depth > 0 && !(b.bullet is .None) { look.tight } else { 0.0 } }
+    full / 2.0
+}
+
+/// An empty line someone is typing on is laid out as the words it's about to hold, so the first
+/// letter doesn't move it.
+priv fn as_words(p: Plan) -> Plan { if p.kind is .Blank { Plan { kind: .Text, ..p } } else { p } }
 
 /// How wide each column of a table is. Narrow ones keep their width and the rest share what's left.
 priv fn shares(want: [f32], room: f32) -> Vec<f32> {
@@ -612,29 +623,39 @@ pub fn Sheet.rows(s: Sheet, width: f32, files: [f32]) -> Rows {
     while i < n {
         let p = s.lines[i].plan
         if p.kind is .Blank {
-            // Blank lines share the space between two blocks. With the caret in them, or at the end
-            // of the note, each gets a line of its own.
             let to = i
-            let warm = false
-            while to < n && s.lines[to].plan.kind is .Blank { warm = warm || s.lines[to].plan.warm; to += 1 }
-            let full = (to - i).to_f32() * body
-            let room = if to == n { full } else {
-                let g = if prev is .Some(a) { std.f32.round(gap(look, s.lines[a].plan, s.lines[to].plan, true) * em) } else { 0.0 }
-                if warm { std.f32.max(g, full) } else { g }
+            let typing: Option<u64> = .None
+            while to < n && s.lines[to].plan.kind is .Blank {
+                if typing is .None && s.lines[to].plan.warm { typing = .Some(to) }
+                to += 1
             }
-            let each = room / (to - i).to_f32()
-            for k in i..to {
+            // The end of the note always has a line to type on.
+            if typing is .None && to == n { typing = .Some(n - 1) }
+            let stop = typing ?? to
+            // The empty lines before it share the space between the blocks on either side.
+            let blanks = stop - i
+            let room = if prev is .Some(a) { std.f32.round(space(look, as_words(s.lines[a].plan), as_words(s.lines[stop].plan), blanks) * em) } else { blanks.to_f32() * body }
+            for k in i..stop {
                 let q = s.lines[k].plan
+                let each = room / blanks.to_f32()
                 let top = y + (k - i).to_f32() * each
                 out.places.push(Place { top, h: each, row: out.rows.len() })
                 out.rows.push(Row { line: k, lo: q.start, hi: q.end, x: 0.0, y: top, h: each, last: true })
             }
             y += room
-            apart = true
-            i = to
+            apart = typing is .None
+            i = stop
+            if typing is .Some(k) {
+                let q = s.lines[k].plan
+                out.places.push(Place { top: y, h: body, row: out.rows.len() })
+                out.rows.push(Row { line: k, lo: q.start, hi: q.end, x: 0.0, y, h: body, last: true })
+                y += body
+                prev = .Some(k)
+                i = k + 1
+            }
             continue
         }
-        if prev is .Some(a) && !apart { y += std.f32.round(gap(look, s.lines[a].plan, p, false) * em) }
+        if prev is .Some(a) && !apart { y += std.f32.round(space(look, as_words(s.lines[a].plan), p, 0) * em) }
         let joined = !apart
         apart = false
         let to = i + 1
