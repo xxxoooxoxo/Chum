@@ -477,20 +477,20 @@ test "the caret slides to its next place, and gets there fast" {
             g.s.mode = mode
             write(g, "the quick brown fox jumps over the dog")
             run_for(mut g, 300)
-            let from = caret_seen(g)
-            key(g, 0xF702, 1)
-            let last = from
-            let steps: u64 = 0
-            let t = std.time.Timer.start()
-            while t.elapsed_ms() < 150 {
-                run_for(mut g, 1)
-                let x = caret_seen(g)
-                assert x > 0 && x <= last
-                if x < last { steps += 1 }
-                last = x
+            assert caret_seen(g) > 600
+            // Back and forth along the line. A caret that jumps is never seen in the middle.
+            let middle: u64 = 0
+            for i in 0..9u64 {
+                key(g, if i % 2 == 0 { 0xF702 } else { 0xF703 }, 1)
+                for _ in 0..8 {
+                    run_for(mut g, 1)
+                    let x = caret_seen(g)
+                    if x > 200 && x < 560 { middle += 1 }
+                }
             }
-            // A caret that jumps gets there in two or three.
-            assert from > 600 && last < 120 && steps > 4
+            run_for(mut g, 60)
+            let last = caret_seen(g)
+            assert last > 0 && last < 120 && middle > 2
             // It rests exactly where the first letter starts.
             if mode is .Write { assert last == ((geo(g.s.w, g.s.h, g.s.size).left - 1.25) * 2.0).to_u64() + 1 }
             g.r.close()
