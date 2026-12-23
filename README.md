@@ -102,6 +102,8 @@ Run `resizing` by itself from a fresh directory, because it changes the note. It
 
 For the portability checks, start with a fresh `notes-portable` directory containing the same test marker. Put a sample PNG in `fixtures/Screen Shot 14.51.png`. Run `portable` and `quit`, then move `notes-portable` to `notes-moved folder` and move `fixtures` out of the way. Relaunch with `CHUM_DIR` set to the new location and run `moved` and `quit` with the new PID. This checks that both notes still preview files after the original paths stop existing.
 
-## Fonts
+## License
 
-The fonts in `assets/fonts` are iA Writer Duo, Mono and Quattro, and IBM Plex Sans and Serif. They are under the [SIL Open Font License](assets/fonts/LICENSE.md).
+Chum is under the [MIT License](LICENSE).
+
+The fonts in `assets/fonts` are iA Writer Duo, Mono and Quattro, and IBM Plex Sans and Serif. They have their own license, the [SIL Open Font License](assets/fonts/LICENSE.md).
