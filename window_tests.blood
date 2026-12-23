@@ -439,6 +439,85 @@ test "the caret rests lit after a while and wakes with a key" {
     }
 }
 
+/// A dark window's pixels, blue, green, red and alpha, two for each point across and down.
+priv fn pixels(g: Rig) -> Vec<u8> needs { ui.WindowHost } {
+    let out: Vec<u8> = []
+    provide { std.mem.Arena } {
+        let raw = std.slice.new<u8>(g.s.w.to_u64() * g.s.h.to_u64() * 16, 0)
+        assert ui.WindowHost.read_pixels(g.s.host, mut raw) != 0
+        // The first row of words is all these tests look at.
+        let row = g.s.w.to_u64() * 8
+        for i in 0..row * 40 { out.push(raw[(TOP * 2.0).to_u64() * row + i]) }
+    }
+    out
+}
+
+/// How far across the first row the caret is drawn, in pixels, or 0 if it isn't.
+priv fn caret_seen(g: Rig) -> u64 needs { ui.WindowHost } {
+    let px = pixels(g)
+    let row = g.s.w.to_u64() * 8
+    // Letters are drawn over it, so look above and below them too.
+    for x in 0..row / 4 {
+        for y in 0..40u64 {
+            let i = row * y + x * 4
+            if px[i] > 180 && px[i + 1] > 140 && px[i + 2] < 60 { return x }
+        }
+    }
+    0
+}
+
+test "the caret slides to its next place, and gets there fast" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-dart")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // On the Markdown, then on the rendered page.
+        for mode in [Mode.Write, .Read] {
+            let g = rig(std.path.join(tmp.path(), if mode is .Write { "source" } else { "page" }), "")
+            g.s.light = false
+            g.s.mode = mode
+            write(g, "the quick brown fox jumps over the dog")
+            run_for(mut g, 300)
+            let from = caret_seen(g)
+            key(g, 0xF702, 1)
+            let last = from
+            let steps: u64 = 0
+            let t = std.time.Timer.start()
+            while t.elapsed_ms() < 150 {
+                run_for(mut g, 1)
+                let x = caret_seen(g)
+                assert x > 0 && x <= last
+                if x < last { steps += 1 }
+                last = x
+            }
+            // A caret that jumps gets there in two or three.
+            assert from > 600 && last < 120 && steps > 4
+            // It rests exactly where the first letter starts.
+            if mode is .Write { assert last == ((geo(g.s.w, g.s.h, g.s.size).left - 1.25) * 2.0).to_u64() + 1 }
+            g.r.close()
+        }
+    }
+}
+
+/// Blood's UI library turns font smoothing off, and `mac.m` turns it back on.
+test "letters are as heavy as macOS draws them" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-smooth")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let g = rig(std.path.join(tmp.path(), "notes"), "")
+        g.s.light = false
+        write(g, "the quick brown fox jumps over the dog")
+        g.s.focused = false
+        run_for(mut g, 300)
+        shot(g, "40-smooth")
+        let px = pixels(g)
+        let ink = 0.0
+        for i in 0..px.len() / 4 { ink += (px[i * 4 + 1].to_f64() - 26.0) / (214.0 - 26.0) }
+        // Without smoothing it comes to 3,296, and with it 4,320.
+        assert ink > 3900.0
+        g.r.close()
+    }
+}
+
 /// The caret is placed on the grid but letters are drawn by the font, so the two must agree.
 test "drawn letters land on the caret grid in every style" {
     provide { std.sys.Host, ui.WindowHost, chum.Mac } {

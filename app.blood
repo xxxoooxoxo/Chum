@@ -61,6 +61,11 @@ priv const DIRECT: ui.motion.Token = ui.motion.Token {
     enter: ui.motion.Spring { duration: 0.001, bounce: 0.0 }
     exit: ui.motion.Spring { duration: 0.001, bounce: 0.0 }
 }
+/// The caret's slide to its next place. It covers most of the way in two or three frames.
+priv const DART: ui.motion.Token = ui.motion.Token {
+    enter: ui.motion.Spring { duration: 0.05, bounce: 0.0 }
+    exit: ui.motion.Spring { duration: 0.05, bounce: 0.0 }
+}
 
 @derive(Copy, Eq, Show)
 pub enum Focus { Off, Sentence, Paragraph }

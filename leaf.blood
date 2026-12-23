@@ -168,14 +168,15 @@ priv fn paint_leaf(s: State, mut v: ui.View<Msg>, r: chum.sheet.Rows, h: f32, c:
         let _ = v.paint_text("Start writing", ui.PaintText { at: ui.Rect.new(left, top, em * 12.0, r.rows[0].h), color: c.dim, font: ui.Font.sized(em, s.theme.face(false, false)) })
     }
     let block = s.block()
-    if active && s.focused && s.page_on && (block || (!s.buf.has_selection() && caret > 0.0)) {
+    if active && s.focused && s.page_on && (block || !s.buf.has_selection()) {
         if block { at = s.vim.cur }
         let row = r.row_at(sheet, at)
         let k = r.rows[row]
         let file = sheet.lines[k.line].plan.kind is .File
-        let x = if file { if at == k.lo { left - 5.0 } else { left + r.col + 5.0 } } else { left + r.x_at(sheet, row, at) }
+        let over = if file { if at == k.lo { -5.0 } else { r.col + 5.0 } } else { r.x_at(sheet, row, at) }
         let tall = if file { k.h } else { std.f32.round(sheet.lines[k.line].size * 1.3) }
-        let y = top + k.y + (k.h - tall) / 2.0
+        let x = left + v.spring("caret-x", over, DART)
+        let y = top + v.spring("caret-y", k.y + (k.h - tall) / 2.0, DART)
         if block && !file {
             let next = if at < k.hi { std.num.min(chum.grid.next(sheet.text, at).end, k.hi) } else { at }
             let wide = r.x_at(sheet, row, next) - r.x_at(sheet, row, at)

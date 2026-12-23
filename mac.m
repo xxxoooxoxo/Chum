@@ -268,6 +268,16 @@ void chum_mac_watch_right_clicks(uint64_t host) {
     }];
 }
 
+// Font smoothing
+//
+// Blood's UI library calls this to turn font smoothing off before it draws each letter, and has no
+// setting to keep it. The linker uses this version for the library's call, so letters come out as
+// heavy as in other Mac apps. macOS's own frameworks still use the real one.
+void CGContextSetAllowsFontSmoothing(CGContextRef c, bool allows) {
+    (void)allows;
+    CGContextSetShouldSmoothFonts(c, true);
+}
+
 // Keeping up with the keys
 //
 // The screen shows frames in the order they're sent, one per refresh. An animation already sends

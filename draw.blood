@@ -238,17 +238,18 @@ priv fn paint_page(s: State, mut v: ui.View<Msg>, text: str, p: chum.flow.Page, 
         let _ = v.paint_text("Start writing", ui.PaintText { at: ui.Rect.new(g.left, TOP - scroll, g.unit * 40.0, g.line), color: c.dim, font })
     }
     let block = s.block()
-    if s.focused && s.page_on && !s.rendered() && (block || (!s.buf.has_selection() && caret > 0.0)) {
+    if s.focused && s.page_on && !s.rendered() && (block || !s.buf.has_selection()) {
         if block { at = s.vim.cur }
         let row = p.row_at(at)
         let r = p.rows[row]
         let file = p.paras[r.para].block is .Attachment
-        let x = if file { if at == r.start { g.left - 5.0 } else { g.left + column(g) + 5.0 } }
-            else { g.left + p.x_at(text, row, at).to_f32() * g.unit }
+        let over = if file { if at == r.start { -5.0 } else { column(g) + 5.0 } } else { p.x_at(text, row, at).to_f32() * g.unit }
         let top = row_y(cards, g.line, row)
         let line = if file { row_y(cards, g.line, row + 1) - top } else { g.line }
         let tall = if file { line - 12.0 } else { std.f32.round(s.size * 1.3) }
-        let y = TOP + top - scroll + (line - tall) / 2.0
+        // It slides along the note, so scrolling carries it with the words.
+        let x = g.left + v.spring("caret-x", over, DART)
+        let y = v.spring("caret-y", TOP + top + (line - tall) / 2.0, DART) - scroll
         if block && !file {
             let wide = if at < r.end { chum.grid.next(text, at).units } else { chum.grid.CELL }
             paint_block(s, mut v, c, x, y, wide.to_f32() * g.unit, tall)
