@@ -1,5 +1,5 @@
-// Draws the app icon: `swift assets/icon.swift OUT.iconset`. A shark's fin crosses the moon over a
-// red sea. The moon's reflection is lines of text, with the caret at the end of the first.
+// Draws the app icon: `swift assets/icon.swift OUT.iconset`. A shark's fin cuts through red water.
+// The lines of a note float just under the surface, with the caret at the end of the first.
 import AppKit
 
 let out = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -15,21 +15,27 @@ func gradient(_ stops: [(CGColor, CGFloat)]) -> CGGradient {
     CGGradient(colorsSpace: space, colors: stops.map(\.0) as CFArray, locations: stops.map(\.1))!
 }
 
-/// The fin, leaning back from the way it's going. It runs on below the water, which covers it.
+func at(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
+
+/// The fin, leaning back from the way it's going, with a nick in its trailing edge. It runs on down
+/// into the water.
 func fin() -> CGPath {
     let p = CGMutablePath()
-    p.move(to: CGPoint(x: 728, y: 330))
-    p.addCurve(to: CGPoint(x: 384, y: 778), control1: CGPoint(x: 704, y: 552), control2: CGPoint(x: 574, y: 744))
-    p.addCurve(to: CGPoint(x: 366, y: 752), control1: CGPoint(x: 364, y: 782), control2: CGPoint(x: 352, y: 768))
-    p.addCurve(to: CGPoint(x: 432, y: 412), control1: CGPoint(x: 440, y: 660), control2: CGPoint(x: 466, y: 514))
-    p.addLine(to: CGPoint(x: 400, y: 330))
+    p.move(to: at(782, 300))
+    p.addCurve(to: at(372, 842), control1: at(742, 570), control2: at(604, 800))
+    p.addCurve(to: at(354, 816), control1: at(352, 846), control2: at(340, 832))
+    p.addCurve(to: at(436, 668), control1: at(392, 772), control2: at(420, 720))
+    p.addCurve(to: at(474, 634), control1: at(440, 652), control2: at(452, 640))
+    p.addCurve(to: at(454, 598), control1: at(462, 628), control2: at(454, 616))
+    p.addCurve(to: at(404, 412), control1: at(462, 528), control2: at(446, 468))
+    p.addCurve(to: at(350, 300), control1: at(384, 380), control2: at(364, 340))
     p.closeSubpath()
     return p
 }
 
-/// The top of the sea, a slow swell from edge to edge.
-func swell(_ y: CGFloat) -> [CGPoint] {
-    stride(from: CGFloat(80), through: 944, by: 4).map { CGPoint(x: $0, y: y + 8 * sin(($0 + 30) / 340 * 2 * .pi)) }
+/// The top of a wave, from edge to edge.
+func swell(_ y: CGFloat, _ height: CGFloat, _ length: CGFloat, _ shift: CGFloat) -> [CGPoint] {
+    stride(from: CGFloat(80), through: 944, by: 4).map { at($0, y + height * sin(($0 + shift) / length * 2 * .pi)) }
 }
 
 func draw(_ px: Int) -> Data {
@@ -39,61 +45,77 @@ func draw(_ px: Int) -> Data {
     let scale = CGFloat(px) / 1024
     c.scaleBy(x: scale, y: scale)
     let tile = CGPath(roundedRect: CGRect(x: 100, y: 100, width: 824, height: 824), cornerWidth: 186, cornerHeight: 186, transform: nil)
+    // Small icons only have room for the big shapes.
+    let small = px <= 32
+
     func bar(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ fill: CGColor) {
         c.addPath(CGPath(roundedRect: CGRect(x: x, y: y, width: w, height: h), cornerWidth: min(w, h) / 2, cornerHeight: min(w, h) / 2, transform: nil))
         c.setFillColor(fill); c.fillPath()
     }
-    func down(_ stops: [(CGColor, CGFloat)], _ from: CGFloat, _ to: CGFloat) {
-        c.drawLinearGradient(gradient(stops), start: CGPoint(x: 0, y: from), end: CGPoint(x: 0, y: to), options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+    func blend(_ stops: [(CGColor, CGFloat)], _ from: CGPoint, _ to: CGPoint) {
+        c.drawLinearGradient(gradient(stops), start: from, end: to, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
     }
+    func glow(_ center: CGPoint, _ radius: CGFloat, _ rgb: Int, _ alpha: CGFloat) {
+        c.drawRadialGradient(gradient([(color(rgb, alpha), 0), (color(rgb, alpha * 0.35), 0.45), (color(rgb, 0), 1)]), startCenter: center, startRadius: 0, endCenter: center, endRadius: radius, options: [])
+    }
+    func inside(_ path: CGPath, _ body: () -> Void) { c.saveGState(); c.addPath(path); c.clip(); body(); c.restoreGState() }
+    func water(_ top: [CGPoint]) -> CGPath {
+        let p = CGMutablePath(); p.addLines(between: top + [at(944, 80), at(80, 80)]); p.closeSubpath(); return p
+    }
+
     // Shadows ignore the scale, so they're sized by hand.
     c.saveGState()
-    c.setShadow(offset: CGSize(width: 0, height: -10 * scale), blur: 24 * scale, color: color(0, 0.34))
-    c.addPath(tile); c.setFillColor(color(0x0A0F1F)); c.fillPath()
+    c.setShadow(offset: CGSize(width: 0, height: -10 * scale), blur: 24 * scale, color: color(0, 0.36))
+    c.addPath(tile); c.setFillColor(color(0x0B0C12)); c.fillPath()
     c.restoreGState()
     c.addPath(tile); c.clip()
 
-    // The sky and the moon.
-    down([(color(0x080C1A), 0), (color(0x1B2648), 0.6), (color(0x4A2C4E), 1)], 924, 400)
-    c.drawRadialGradient(gradient([(color(0x86A2FF, 0.55), 0), (color(0x5B6FE0, 0), 1)]), startCenter: CGPoint(x: 520, y: 588), startRadius: 200, endCenter: CGPoint(x: 520, y: 588), endRadius: 470, options: [])
-    c.saveGState()
-    c.addEllipse(in: CGRect(x: 268, y: 336, width: 504, height: 504)); c.clip()
-    down([(color(0xFFFBF1), 0), (color(0xFFE6C2), 1)], 840, 420)
-    c.restoreGState()
+    // Night, lit red from the water.
+    blend([(color(0x2A2D3A), 0), (color(0x14151D), 0.55), (color(0x1D0A12), 1)], at(512, 924), at(512, 420))
+    glow(at(540, 430), 470, 0xFF1C3C, 0.62)
 
-    // The fin, with moonlight along its leading edge.
-    c.addPath(fin()); c.setFillColor(color(0x060912)); c.fillPath()
-    if px > 64 {
-        c.saveGState()
-        c.addPath(fin()); c.clip()
-        // Only the front catches it: the fin again, moved back, covers the rest.
-        c.addPath(fin()); c.setFillColor(color(0x34477E)); c.fillPath()
-        c.translateBy(x: -16, y: -14)
-        c.setShadow(offset: .zero, blur: 22 * scale, color: color(0x060912))
-        c.addPath(fin()); c.setFillColor(color(0x060912)); c.fillPath()
-        c.restoreGState()
+    // The far wave.
+    let far = swell(476, 13, 420, 150)
+    inside(water(far)) { blend([(color(0xB20F2B), 0), (color(0x6A0719), 1)], at(0, 490), at(0, 330)) }
+
+    // The fin: light from the front, shade behind, and red coming up off the water.
+    let shark = fin()
+    c.saveGState()
+    c.setShadow(offset: CGSize(width: -10 * scale, height: -4 * scale), blur: 34 * scale, color: color(0x05060A, 0.7))
+    c.addPath(shark); c.setFillColor(color(0xDDE3EE)); c.fillPath()
+    c.restoreGState()
+    inside(shark) {
+        blend([(color(0xFFFFFF), 0), (color(0xE6EBF4), 0.45), (color(0xAEB8CC), 1)], at(640, 800), at(470, 420))
+        if !small { blend([(color(0x4C5873, 0.85), 0), (color(0x6F7C99, 0.42), 0.4), (color(0x8E9AB5, 0), 1)], at(392, 560), at(590, 640)) }
+        blend([(color(0xF0183A, 0.78), 0), (color(0xF0183A, 0.40), 0.3), (color(0xF0183A, 0.12), 0.65), (color(0xF0183A, 0), 1)], at(0, 420), at(0, 650))
     }
 
-    // The sea, with a line of foam where it meets the sky.
-    let top = swell(412)
-    c.saveGState()
-    c.addLines(between: top + [CGPoint(x: 944, y: 80), CGPoint(x: 80, y: 80)]); c.closePath(); c.clip()
-    down([(color(0xEE1936), 0), (color(0xA30B25), 0.45), (color(0x3A0211), 1)], 420, 100)
+    // The near wave, with the fin showing faintly through it.
+    let near = swell(424, 15, 372, 24)
+    inside(water(near)) {
+        blend([(color(0xFF2745), 0), (color(0xD21431), 0.26), (color(0x8A0A22), 0.62), (color(0x43030F), 1)], at(0, 440), at(0, 100))
+        if !small {
+            inside(shark) { blend([(color(0xFFC4CC, 0.34), 0), (color(0xFFC4CC, 0.10), 0.5), (color(0xFFC4CC, 0), 1)], at(0, 430), at(0, 312)) }
+            // Light under the crest, and a darker fold below it.
+            inside(water(swell(400, 13, 372, 40))) { blend([(color(0x7A0820, 0.34), 0), (color(0x7A0820, 0), 1)], at(0, 412), at(0, 330)) }
+        }
+    }
+    c.addLines(between: near); c.setLineWidth(small ? 14 : 9); c.replacePathWithStrokedPath()
+    c.saveGState(); c.clip()
+    blend([(color(0xFF6D80, 0.35), 0), (color(0xFFF0F1), 0.6), (color(0xFF6D80, 0.45), 1)], at(120, 0), at(930, 0))
     c.restoreGState()
-    c.addLines(between: top); c.setStrokeColor(color(0xFF8A94, 0.75)); c.setLineWidth(7); c.strokePath()
 
-    // The reflection. Small icons only have room for the first line.
-    let small = px <= 32
-    bar(300, small ? 254 : 300, small ? 330 : 320, small ? 62 : 38, color(0xFFEBD8))
-    bar(small ? 676 : 656, small ? 206 : 264, small ? 62 : 38, small ? 158 : 110, color(0x1CCBFF))
-    if !small {
-        bar(352, 222, 268, 38, color(0xFFD6C2, 0.6))
-        bar(404, 144, 164, 38, color(0xFFC3AE, 0.32))
+    // The note.
+    if small {
+        bar(218, 232, 400, 74, color(0xFFFFFF)); bar(674, 176, 74, 186, color(0x2AD0FF))
+    } else {
+        bar(224, 262, 432, 44, color(0xFFFFFF)); bar(708, 200, 46, 168, color(0x2AD0FF))
+        bar(224, 178, 286, 44, color(0xFFFFFF, 0.46))
     }
 
     // A thin edge of light along the top of the tile.
     c.addPath(tile); c.setLineWidth(6); c.replacePathWithStrokedPath(); c.clip()
-    down([(color(0xFFFFFF, 0.45), 0), (color(0xFFFFFF, 0), 1)], 924, 640)
+    blend([(color(0xFFFFFF, 0.4), 0), (color(0xFFFFFF, 0), 1)], at(0, 924), at(0, 640))
     return rep.representation(using: .png, properties: [:])!
 }
 
