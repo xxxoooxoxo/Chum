@@ -1,0 +1,497 @@
+/// Vim's search patterns. A pattern becomes a list of steps, and matching never tries the same step
+/// at the same place twice, so no pattern can make a long note hang.
+namespace chum.vim
+
+/// One step of a pattern.
+@derive(Copy)
+enum Op {
+    Char { c: u32 }
+    Any
+    /// One of the characters in `sets[at]`.
+    Set { at: u64 }
+    /// A line break.
+    Break
+    LineLo
+    LineHi
+    WordLo
+    WordHi
+    /// Remember this place, as the start (0) or end (1) of the match or of a group.
+    Keep { slot: u64 }
+    /// Try `a` first, then `b`.
+    Fork { a: u64, b: u64 }
+    Go { to: u64 }
+    Done
+}
+
+/// Characters by range and by class, or everything else if `not`.
+struct Class {
+    not: bool = false
+    /// Whether a line break counts too, as in `\_s`.
+    breaks: bool = false
+    ranges: Vec<(u32, u32)> = []
+}
+
+/// A compiled pattern.
+struct Pattern {
+    ops: Vec<Op> = []
+    sets: Vec<Class> = []
+    fold: bool = false
+    groups: u64 = 0
+    /// Whether a match can run past its line.
+    long: bool = false
+}
+
+priv struct Reader {
+    src: str
+    at: u64 = 0
+    /// 1 for the usual meaning of characters, 2 after `\v`, 0 after `\V`.
+    magic: u32 = 1
+    fold: Option<bool> = .None
+    out: Pattern = Pattern {}
+}
+
+@derive(Copy)
+priv struct BadPattern {}
+
+/// Compiles `src`. `smart` ignores case unless the pattern has a capital, and `fold` always does.
+priv fn compile(src: str, smart: bool, fold: bool) -> Option<Pattern> {
+    let r = Reader { src: src.clone() }
+    let done = try r.either()
+    if done is .Err(_) || r.at < r.src.len() { return .None }
+    r.out.ops.push(.Done)
+    r.out.fold = r.fold ?? (fold || (smart && !has_capital(src)))
+    .Some(r.out.clone())
+}
+
+/// Whether a pattern has a capital that isn't part of something like `\S`.
+priv fn has_capital(src: str) -> bool {
+    let i: u64 = 0
+    while i < src.len() {
+        let d = std.text.decode_char(src, i)
+        if d.c == '\\' {
+            i += 1
+            if i < src.len() && (src.byte(i) == '_' || src.byte(i) == '%') { i += 1 }
+            if i < src.len() { i += std.text.decode_char(src, i).len }
+            continue
+        }
+        if std.text.lower(src[i..i + d.len]) != src[i..i + d.len] { return true }
+        i += d.len
+    }
+    false
+}
+
+/// The next atom's character, and whether it has its special meaning.
+priv fn Reader.peek(r: Reader) -> Option<(u32, bool, u64)> {
+    if r.at >= r.src.len() { return .None }
+    let d = std.text.decode_char(r.src, r.at)
+    if d.c == '\\' && r.at + 1 < r.src.len() {
+        let e = std.text.decode_char(r.src, r.at + 1)
+        // A backslash turns on what isn't special by itself, and turns off what is.
+        return .Some((plain(e.c), !(r.special(e.c)), 1 + e.len))
+    }
+    .Some((plain(d.c), r.special(d.c), d.len))
+}
+
+priv fn plain(c: u32) -> u32 { c }
+
+/// Whether `c` means something without a backslash.
+priv fn Reader.special(r: Reader, c: u32) -> bool {
+    if c == '^' || c == '$' { return true }
+    if r.magic == 0 { return false }
+    if c == '.' || c == '*' || c == '[' || c == '~' { return true }
+    r.magic == 2 && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80 || c == ' ' || c == '/' || c == '"' || c == '\'' || c == '-' || c == ',' || c == ':' || c == ';' || c == '!' || c == '#' || c == '`' || c == ']' || c == '}')
+}
+
+priv fn Reader.push(mut r: Reader, op: Op) { r.out.ops.push(op) }
+
+priv fn Reader.either(mut r: Reader) fails { BadPattern } {
+    let start = r.out.ops.len()
+    let exits: Vec<u64> = []
+    r.run()?
+    while r.peek() is .Some(k) && k.0 == '|' && k.1 {
+        r.at += k.2
+        // Make room for a fork before what's there so far.
+        r.shift(start, 1)
+        r.out.ops[start] = .Fork { a: start + 1, b: r.out.ops.len() + 1 }
+        for i in 0..exits.len() { exits[i] = exits[i] + 1 }
+        exits.push(r.out.ops.len())
+        r.push(.Go { to: 0 })
+        start = r.out.ops.len()
+        r.run()?
+    }
+    for e in exits { r.out.ops[e] = .Go { to: r.out.ops.len() } }
+}
+
+/// Moves the steps from `from` on along by `n`, leaving a gap.
+priv fn Reader.shift(mut r: Reader, from: u64, n: u64) {
+    let tail: Vec<Op> = r.out.ops.slice(from, r.out.ops.len())
+    r.out.ops.truncate(from)
+    for _ in 0..n { r.out.ops.push(.Break) }
+    for op in tail { r.out.ops.push(moved(op, from, n)) }
+}
+
+priv fn moved(op: Op, from: u64, n: u64) -> Op {
+    match op {
+        .Fork { a, b } => .Fork { a: if a >= from { a + n } else { a }, b: if b >= from { b + n } else { b } }
+        .Go { to } => .Go { to: if to >= from { to + n } else { to } }
+        _ => op
+    }
+}
+
+priv fn Reader.run(mut r: Reader) fails { BadPattern } {
+    let first = true
+    while r.peek() is .Some(k) {
+        if k.1 && (k.0 == '|' || k.0 == ')') { return }
+        let start = r.out.ops.len()
+        let solid = r.atom(k.0, k.1, k.2, first)?
+        first = false
+        if solid { r.repeat(start)? }
+    }
+}
+
+/// Reads one atom, and says whether it can repeat.
+priv fn Reader.atom(mut r: Reader, c: u32, on: bool, len: u64, first: bool) -> bool fails { BadPattern } {
+    let escaped = r.src.byte(r.at) == '\\'
+    r.at += len
+    if !on { r.push(.Char { c }); return true }
+    if c == '.' { r.push(.Any); return true }
+    if c == '^' {
+        // It's only the start of a line where a line could start.
+        if !first && !escaped && r.magic != 2 { r.push(.Char { c }); return true }
+        if escaped { r.push(.Char { c }); return true }
+        r.push(.LineLo)
+        return false
+    }
+    if c == '$' {
+        if escaped { r.push(.Char { c }); return true }
+        let last = if r.peek() is .Some(k) { k.1 && (k.0 == '|' || k.0 == ')' || k.0 == 'n') } else { true }
+        if !last && r.magic != 2 { r.push(.Char { c }); return true }
+        r.push(.LineHi)
+        return false
+    }
+    if c == '*' && first { r.push(.Char { c }); return true }
+    if c == '[' {
+        if r.set()? is .Some(k) { r.out.sets.push(k); r.push(.Set { at: r.out.sets.len() - 1 }) } else { r.push(.Char { c }) }
+        return true
+    }
+    if c == '~' { r.push(.Char { c }); return true }
+    if c == '<' { r.push(.WordLo); return false }
+    if c == '>' { r.push(.WordHi); return false }
+    if c == '(' {
+        r.out.groups += 1
+        let g = r.out.groups
+        r.push(.Keep { slot: g * 2 })
+        r.either()?
+        r.close()?
+        r.push(.Keep { slot: g * 2 + 1 })
+        return true
+    }
+    if c == '%' {
+        let .Some(k) = r.peek() else { fail BadPattern {} }
+        if k.0 != '(' { fail BadPattern {} }
+        r.at += k.2
+        r.either()?
+        r.close()?
+        return true
+    }
+    if c == 'v' { r.magic = 2; return false }
+    if c == 'V' { r.magic = 0; return false }
+    if c == 'm' { r.magic = 1; return false }
+    if c == 'M' { r.magic = 0; return false }
+    if c == 'c' { r.fold = .Some(true); return false }
+    if c == 'C' { r.fold = .Some(false); return false }
+    if c == 'z' {
+        if r.at >= r.src.len() { fail BadPattern {} }
+        let b = r.src.byte(r.at)
+        r.at += 1
+        if b == 's' { r.push(.Keep { slot: 0 }) } else if b == 'e' { r.push(.Keep { slot: 1 }) } else { fail BadPattern {} }
+        return false
+    }
+    if c == 'n' { r.out.long = true; r.push(.Break); return true }
+    if c == 't' { r.push(.Char { c: '\t' }); return true }
+    if c == 'e' { r.push(.Char { c: 27 }); return true }
+    if c == '_' {
+        if r.at >= r.src.len() { fail BadPattern {} }
+        let b = r.src.byte(r.at)
+        r.at += 1
+        r.out.long = true
+        if b == '^' { r.push(.LineLo); return false }
+        if b == '$' { r.push(.LineHi); return false }
+        if b == '.' { r.out.sets.push(Class { not: true, breaks: true }); r.push(.Set { at: r.out.sets.len() - 1 }); return true }
+        let k = if b == '[' { r.set()? } else { class_of(b.to_u32()) }
+        let .Some(k) = k else { fail BadPattern {} }
+        r.out.sets.push(Class { not: k.not, breaks: true, ranges: k.ranges.clone() })
+        r.push(.Set { at: r.out.sets.len() - 1 })
+        return true
+    }
+    if class_of(c) is .Some(k) { r.out.sets.push(k); r.push(.Set { at: r.out.sets.len() - 1 }); return true }
+    if (c >= '0' && c <= '9') || c == '{' || c == '+' || c == '=' || c == '?' || c == '@' || c == '&' { fail BadPattern {} }
+    r.push(.Char { c })
+    true
+}
+
+priv fn Reader.close(mut r: Reader) fails { BadPattern } {
+    let .Some(k) = r.peek() else { fail BadPattern {} }
+    if k.0 != ')' || !k.1 { fail BadPattern {} }
+    r.at += k.2
+}
+
+/// The characters that `\s`, `\w` and the like stand for.
+priv fn class_of(c: u32) -> Option<Class> {
+    let low = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+    let ranges: Vec<(u32, u32)> = match low {
+        's' => [(9, 9), (32, 32)]
+        'd' => [('0', '9')]
+        'x' => [('0', '9'), ('a', 'f'), ('A', 'F')]
+        'o' => [('0', '7')]
+        'w' => [('0', '9'), ('a', 'z'), ('A', 'Z'), ('_', '_')]
+        'h' => [('a', 'z'), ('A', 'Z'), ('_', '_')]
+        'a' => [('a', 'z'), ('A', 'Z')]
+        'l' => [('a', 'z')]
+        'u' => [('A', 'Z')]
+        // Letters of a word, in any script.
+        'k' | 'i' => [('0', '9'), ('a', 'z'), ('A', 'Z'), ('_', '_'), (0xc0, 0x10ffff)]
+        _ => { return .None }
+    }
+    .Some(Class { not: c != low && !(low == 'k' || low == 'i'), ranges })
+}
+
+/// Reads a set such as `[a-z]`, just after its `[`. Without a closing `]`, it's a plain bracket.
+priv fn Reader.set(mut r: Reader) -> Option<Class> fails { BadPattern } {
+    let i = r.at
+    let n = r.src.len()
+    let k = Class {}
+    if i < n && r.src.byte(i) == '^' { k.not = true; i += 1 }
+    let first = true
+    while i < n {
+        let d = std.text.decode_char(r.src, i)
+        if d.c == ']' && !first { r.at = i + 1; return .Some(k) }
+        first = false
+        if d.c == '[' && i + 1 < n && r.src.byte(i + 1) == ':' {
+            if (try r.src.find_from(":]", i + 2)).ok() is .Some(e) {
+                let name = r.src[i + 2..e].clone()
+                let inner = match name {
+                    "alpha" => 'a', "digit" => 'd', "alnum" => 'n', "space" => 's', "blank" => 's', "lower" => 'l', "upper" => 'u', "xdigit" => 'x', "punct" => 'p', _ => 0u32
+                }
+                if inner == 0 { fail BadPattern {} }
+                if inner == 'p' { for q in [(33u32, 47u32), (58, 64), (91, 96), (123, 126)] { k.ranges.push(q) } }
+                else if inner == 'n' { for q in [(48u32, 57u32), (97, 122), (65, 90)] { k.ranges.push(q) } }
+                else if class_of(inner) is .Some(c) { for q in c.ranges { k.ranges.push(q) } }
+                i = e + 2
+                continue
+            }
+        }
+        let lo = plain(d.c)
+        i += d.len
+        if lo == '\\' && i < n {
+            let e = r.src.byte(i)
+            if e == '\\' || e == ']' || e == '^' || e == '-' { lo = e.to_u32(); i += 1 }
+            else if e == 't' { lo = 9; i += 1 }
+            else if e == 'n' { k.breaks = true; r.out.long = true; i += 1; continue }
+        }
+        if i + 1 < n && r.src.byte(i) == '-' && r.src.byte(i + 1) != ']' {
+            let e = std.text.decode_char(r.src, i + 1)
+            if e.c < lo { fail BadPattern {} }
+            k.ranges.push((lo, plain(e.c)))
+            i += 1 + e.len
+            continue
+        }
+        k.ranges.push((lo, lo))
+    }
+    .None
+}
+
+/// Reads `*`, `\+`, `\=` or `\{n,m}` after the atom that began at step `start`.
+priv fn Reader.repeat(mut r: Reader, start: u64) fails { BadPattern } {
+    let .Some(k) = r.peek() else { return }
+    if !k.1 { return }
+    let lo: u64 = 0
+    let hi: Option<u64> = .None
+    let lazy = false
+    if k.0 == '*' { r.at += k.2 }
+    else if k.0 == '+' { r.at += k.2; lo = 1 }
+    else if k.0 == '=' || k.0 == '?' { r.at += k.2; hi = .Some(1) }
+    else if k.0 == '{' {
+        r.at += k.2
+        if byte_is(r.src, r.at, '-') { lazy = true; r.at += 1 }
+        let a = r.number()
+        lo = a ?? 0
+        if byte_is(r.src, r.at, ',') { r.at += 1; hi = r.number() } else { hi = a }
+        if byte_is(r.src, r.at, '\\') { r.at += 1 }
+        if !byte_is(r.src, r.at, '}') { fail BadPattern {} }
+        r.at += 1
+        if hi is .Some(h) && h < lo { hi = .Some(lo); lo = h }
+        if lo > 200 || (hi is .Some(h) && h > 200) { fail BadPattern {} }
+    } else { return }
+    let body: Vec<Op> = r.out.ops.slice(start, r.out.ops.len())
+    // Counts inside counts multiply, so there's a limit to how long a pattern gets.
+    if body.len() * std.num.max(lo, hi ?? 1) > 20_000 { fail BadPattern {} }
+    r.out.ops.truncate(start)
+    for _ in 0..lo { r.lay(body, start) }
+    if hi is .Some(h) {
+        let forks: Vec<u64> = []
+        for _ in lo..h { forks.push(r.out.ops.len()); r.push(.Break); r.lay(body, start) }
+        let end = r.out.ops.len()
+        for f in forks { r.out.ops[f] = if lazy { .Fork { a: end, b: f + 1 } } else { .Fork { a: f + 1, b: end } } }
+        return
+    }
+    let top = r.out.ops.len()
+    r.push(.Break)
+    r.lay(body, start)
+    r.push(.Go { to: top })
+    let end = r.out.ops.len()
+    r.out.ops[top] = if lazy { .Fork { a: end, b: top + 1 } } else { .Fork { a: top + 1, b: end } }
+}
+
+priv fn Reader.number(mut r: Reader) -> Option<u64> {
+    let from = r.at
+    while r.at < r.src.len() && r.src.byte(r.at) >= '0' && r.src.byte(r.at) <= '9' { r.at += 1 }
+    if r.at == from { .None } else { (try std.num.parse_u64(r.src[from..r.at])).ok() }
+}
+
+/// Adds the steps in `body`, which were first at `was`.
+priv fn Reader.lay(mut r: Reader, body: Vec<Op>, was: u64) {
+    let now = r.out.ops.len()
+    for op in body {
+        r.out.ops.push(match op {
+            .Fork { a, b } => .Fork { a: a - was + now, b: b - was + now }
+            .Go { to } => .Go { to: to - was + now }
+            _ => op
+        })
+    }
+}
+
+/// Where a match is, with its groups: starts and ends in turn, the whole match first.
+struct Hit {
+    slots: Vec<Option<u64>>
+    /// Whether it took in the end of the last line, which has no character of its own.
+    long: bool = false
+}
+
+fn Hit.lo(h: Hit) -> u64 { h.slots[0] ?? 0 }
+fn Hit.hi(h: Hit) -> u64 { std.num.max(h.slots[1] ?? 0, h.slots[0] ?? 0) }
+
+/// Places already tried, as one bit for each step and offset.
+priv struct Tried {
+    from: u64
+    wide: u64
+    bits: Vec<u64>
+}
+
+priv fn same(a: u32, b: u32, fold: bool) -> bool {
+    if a == b { return true }
+    if !fold { return false }
+    let .Some(x) = std.text.Char.check(a) else { return false }
+    let .Some(y) = std.text.Char.check(b) else { return false }
+    std.text.fold_char(x) == std.text.fold_char(y)
+}
+
+priv fn Class.has(k: Class, c: u32, fold: bool) -> bool {
+    let found = false
+    for q in k.ranges {
+        if c >= q.0 && c <= q.1 { found = true; break }
+        if fold && c < 0x80 {
+            let other = if c >= 'a' && c <= 'z' { c - 32 } else if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+            if other >= q.0 && other <= q.1 { found = true; break }
+        }
+    }
+    found != k.not
+}
+
+priv fn keyword_at(t: str, at: u64) -> bool { kind(t, at, false) >= 2 }
+
+/// The kind of the character before `at`, or 0 at a line's start.
+priv fn kind_before(t: str, at: u64) -> u32 { if bol(t, at) { 0 } else { kind(t, prev(t, at), false) } }
+
+/// The match that starts at `from`, if there is one.
+fn Pattern.at(p: Pattern, t: str, from: u64, mut seen: Tried) -> Option<Hit> {
+    // Each entry is a step, a place, and a slot to put back when it's reached.
+    let stack: Vec<(u64, u64, u64, Option<u64>)> = []
+    let slots: Vec<Option<u64>> = Vec.filled(p.groups * 2 + 2, .None)
+    let long = false
+    slots[0] = .Some(from)
+    stack.push((0, from, std.u64.MAX, .None))
+    while (try stack.pop()).ok() is .Some(e) {
+        if e.2 != std.u64.MAX { slots[e.2] = e.3; continue }
+        let pc = e.0
+        let at = e.1
+        loop {
+            let bit = (at - seen.from) * seen.wide + pc
+            let mask: u64 = 1u64 << (bit % 64)
+            let word = bit / 64
+            while word >= seen.bits.len() { seen.bits.push(0) }
+            if (seen.bits[word] & mask) != 0 { break }
+            seen.bits[word] = seen.bits[word] | mask
+            match p.ops[pc] {
+                .Done => {
+                    if slots[1] is .None { slots[1] = .Some(at) }
+                    return .Some(Hit { slots: move slots, long })
+                }
+                .Char { c } => {
+                    if at >= t.len() || t.byte(at) == '\n' { break }
+                    let d = std.text.decode_char(t, at)
+                    if !same(d.c, c, p.fold) { break }
+                    at += d.len
+                    pc += 1
+                }
+                .Any => { if eol(t, at) { break }; at = next(t, at); pc += 1 }
+                .Set { at: i } => {
+                    if at >= t.len() { if !p.sets[i].breaks { break }; long = true; pc += 1; continue }
+                    if t.byte(at) == '\n' { if !p.sets[i].breaks { break }; at += 1; pc += 1; continue }
+                    let d = std.text.decode_char(t, at)
+                    if !p.sets[i].has(d.c, p.fold) { break }
+                    at += d.len
+                    pc += 1
+                }
+                // The last line counts as ending in a break too.
+                .Break => { if at < t.len() { if t.byte(at) != '\n' { break }; at += 1 } else { long = true }; pc += 1 }
+                .LineLo => { if !bol(t, at) { break }; pc += 1 }
+                .LineHi => { if !eol(t, at) { break }; pc += 1 }
+                .WordLo => { if !keyword_at(t, at) || kind_before(t, at) == kind(t, at, false) { break }; pc += 1 }
+                .WordHi => { if kind_before(t, at) < 2 || kind_before(t, at) == kind(t, at, false) { break }; pc += 1 }
+                .Keep { slot } => { stack.push((0, 0, slot, slots[slot])); slots[slot] = .Some(at); pc += 1 }
+                .Fork { a, b } => { stack.push((b, at, std.u64.MAX, .None)); pc = a }
+                .Go { to } => pc = to
+            }
+        }
+    }
+    .None
+}
+
+/// Every match on the line that starts at `lo`, in order and without overlaps.
+fn Pattern.on_line(p: Pattern, t: str, lo: u64, mut out: Vec<Hit>) {
+    let hi = line_hi(t, lo)
+    let at = lo
+    let seen = Tried { from: lo, wide: p.ops.len(), bits: [] }
+    let head: Option<u32> = if p.ops[0] is .Char { c } { .Some(c) } else { .None }
+    loop {
+        if head is .Some(c) { while at < hi && !same(std.text.decode_char(t, at).c, c, p.fold) { at += std.text.decode_char(t, at).len } }
+        if at > hi { return }
+        if p.at(t, at, mut seen) is .Some(h) {
+            let end = h.hi()
+            // After a match, an empty one at the line's end doesn't count.
+            if h.lo() >= hi && h.lo() > lo && !out.is_empty() && at > lo && out[out.len() - 1].hi() == hi && out[out.len() - 1].lo() >= lo { return }
+            let past = if end > at { end } else if at < hi { next(t, at) } else { hi + 1 }
+            out.push(h)
+            if past >= hi { return }
+            at = past
+            seen = Tried { from: at, wide: p.ops.len(), bits: [] }
+            continue
+        }
+        if at >= hi { return }
+        at += std.text.decode_char(t, at).len
+    }
+}
+
+/// Every match in the note, in order.
+fn Pattern.all(p: Pattern, t: str) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let lo: u64 = 0
+    while lo <= t.len() {
+        p.on_line(t, lo, mut out)
+        let hi = line_hi(t, lo)
+        if hi >= t.len() { break }
+        lo = hi + 1
+    }
+    out
+}

@@ -154,6 +154,8 @@ pub enum Cmd {
     Fit
     Spelling
     Gestures
+    /// Vim's keys, on or off.
+    Vim
     Quit
 }
 
@@ -161,6 +163,8 @@ pub enum Cmd {
 pub enum Msg {
     Run { cmd: Cmd }
     Type { text: str }
+    /// A key for Vim, as `chum.vim` knows it.
+    Press { key: u32 }
     Compose { text: str, caret: u64 }
     Down { x: f32, y: f32, clicks: u32, extend: bool }
     /// A click with Command, which opens a link on the rendered page.
@@ -223,6 +227,8 @@ priv struct Laid {
     marks: Vec<chum.edit.Span> = []
     marks_rev: u64 = 0
     needle: str = ""
+    /// What Vim was looking for.
+    sought: str = ""
 }
 
 pub struct State {
@@ -288,6 +294,17 @@ pub struct State {
     /// The words highlighted in the text.
     needle: str = ""
     notice: Option<Notice> = .None
+    /// Whether Vim's keys are on, and what it remembers.
+    pub vim_on: bool = false
+    vim: chum.vim.Vim = chum.vim.Vim.new()
+    /// The match to show while a search is being typed.
+    peek: Option<u64> = .None
+    /// The column that `gj` and `gk` keep to, as the page measures it.
+    aim: Option<f32> = .None
+    /// Whether the last key chose what's in view, so the page shouldn't scroll to the cursor.
+    kept_view: bool = false
+    /// Whether the note about to open is one Vim is going back to.
+    staying: bool = false
     pub spelling: bool = true
     /// Misspelled words, as of `proofed`.
     typos: Vec<chum.edit.Span> = []
@@ -430,10 +447,12 @@ fn State.lay(mut s: State) {
         }
         s.proofed = rev
     }
-    if s.laid.marks_rev != rev || s.laid.needle != s.needle {
-        s.laid.marks = file_matches(s.buf.text, s.laid.page, s.needle)
+    let sought = if s.vim_on && s.needle.is_empty() { s.vim.sought() } else { "" }
+    if s.laid.marks_rev != rev || s.laid.needle != s.needle || s.laid.sought != sought {
+        s.laid.marks = if sought.is_empty() { file_matches(s.buf.text, s.laid.page, s.needle) } else { s.vim.hits(s.buf.text) }
         s.laid.marks_rev = rev
         s.laid.needle = s.needle.clone()
+        s.laid.sought = sought
     }
 }
 
@@ -534,7 +553,10 @@ priv fn respond(s: State, e: ui.InputEvent) -> ui.Reply<Msg> {
         .Leave => if s.over { .Send(.Away) } else { .Pass }
         .Up { .. } | .Cancel => if s.drag is .None { .Pass } else { .Send(.Release) }
         .Wheel { dy, .. } => .Send(.Scroll { x: e.x, dy })
-        .Key { key, .. } => match command(key, e.mods) { .Some(cmd) => .Send(.Run { cmd }), .None => .Pass }
+        .Key { key, .. } => {
+            if s.vim_key(key, e.mods) is .Some(k) { return .Send(.Press { key: k }) }
+            match command(key, e.mods) { .Some(cmd) => .Send(.Run { cmd }), .None => .Pass }
+        }
         .Text { text } => .Send(.Type { text: text.clone() })
         .Focus => .Send(.Page { on: true })
         .Blur => .Send(.Page { on: false })
@@ -558,7 +580,7 @@ fn State.reveal(mut s: State, ease: bool) {
     if s.rendered() { return }
     s.lay()
     let g = s.metrics()
-    let row = s.laid.page.row_at(s.buf.at)
+    let row = s.laid.page.row_at(s.eye())
     let y = TOP + row_y(s.laid.cards, g.line, row)
     let height = row_y(s.laid.cards, g.line, row + 1) - (y - TOP)
     let to = s.scroll
@@ -617,7 +639,9 @@ fn State.tell(mut s: State, text: str) needs { ui.WindowHost } {
 /// Selects the match after the caret, or before it if `back`.
 priv fn State.seek(mut s: State, back: bool) {
     s.lay()
-    if chum.find.step(s.laid.marks, s.buf.selection(), back) is .Some(m) {
+    // Vim's cursor stands on a match rather than selecting it.
+    let here = if s.vim_on { chum.edit.Span { lo: s.vim.cur, hi: s.vim.cur + 1 } } else { s.buf.selection() }
+    if chum.find.step(s.laid.marks, here, back) is .Some(m) {
         s.select_match(m)
         s.reveal(true)
     }
@@ -633,7 +657,7 @@ priv fn State.seek_first(mut s: State) {
     }
 }
 
-priv fn State.open_panel(mut s: State, panel: Panel) {
+fn State.open_panel(mut s: State, panel: Panel) {
     // The same key closes it again.
     let to = if s.panel == panel && !(panel is .Find) { Panel.None } else { panel }
     s.panel = to
@@ -699,6 +723,7 @@ priv fn State.choose_row(mut s: State) needs { ui.WindowHost, chum.Mac, std.sys.
     s.new_note()
     s.buf.paste("# ${query.trim()}\n\n")
     s.touched()
+    s.begin_typing()
 }
 
 /// Writes the open note if it has unsaved changes. A new note with no text never becomes a file.
@@ -719,6 +744,7 @@ pub fn State.save(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
 }
 
 priv fn State.load(mut s: State, path: str, move text: str) {
+    let left = s.buf.text.clone()
     s.path = path.clone()
     s.buf = chum.edit.Buffer.new(chum.edit.plain(text))
     s.laid = Laid {}
@@ -731,6 +757,13 @@ priv fn State.load(mut s: State, path: str, move text: str) {
     // Show the top of the note; the caret waits at the end, and typing goes to it.
     s.scroll = 0.0
     s.read = 0.0
+    if s.vim_on {
+        // Vim starts at the top, or goes back to where it was in this note.
+        s.peek = .None
+        s.aim = .None
+        s.vim.opened(mut s.buf, path, left, !s.staying)
+        s.reveal(false)
+    }
     if !(s.focus is .Off) { s.reveal(false) }
 }
 
@@ -741,7 +774,7 @@ priv fn State.new_note(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
     s.load(chum.library.fresh_path(s.dir), "")
 }
 
-priv fn State.open_note(mut s: State, path: str) needs { std.sys.Fs, std.sys.Clock } {
+fn State.open_note(mut s: State, path: str) needs { std.sys.Fs, std.sys.Clock } {
     if path == s.path { return }
     s.save()
     let found: Option<str> = try std.sys.Fs.read_text(path)
@@ -791,6 +824,7 @@ priv fn State.today(mut s: State) needs { ui.WindowHost, std.sys.Fs, std.sys.Clo
     s.path = path
     s.buf.paste("# $title\n\n")
     s.touched()
+    s.begin_typing()
 }
 
 /// Adds what was swabbed to the Bucket as a task, without leaving the open note.
@@ -827,7 +861,7 @@ fn State.add_to_bucket(mut s: State, words: str) needs { ui.WindowHost, std.sys.
 /// Opens the newest note, or a blank one in an empty folder.
 pub fn State.start(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
     s.refresh()
-    if s.notes.is_empty() { s.new_note(); return }
+    if s.notes.is_empty() { s.new_note(); s.begin_typing(); return }
     let path = s.notes[0].path.clone()
     s.open_note(path)
 }
@@ -871,7 +905,7 @@ pub fn State.remember(s: State) needs { std.sys.Fs } {
         layout: chum.settings.LAYOUT, width: (if s.narrow > 0.0 { s.narrow + s.side_w() } else if s.full { s.own_w } else { s.w }).to_u64(), height: s.tall.to_u64(), text_size: s.size.to_u64()
         focus: match s.focus { .Off => 0, .Sentence => 1, .Paragraph => 2 }
         spelling: s.spelling, on_top: s.on_top, fit: s.fit, gestures: s.gestures, pins: s.pins.clone()
-        mode: match s.mode { .Write => 0, .Split => 1, .Read => 2 }, beside: s.beside, theme: s.theme.index(), sidebar: s.sidebar, floor: if s.fit { s.tall.to_u64() } else { 0 }
+        mode: match s.mode { .Write => 0, .Split => 1, .Read => 2 }, beside: s.beside, theme: s.theme.index(), sidebar: s.sidebar, vim: s.vim_on, floor: if s.fit { s.tall.to_u64() } else { 0 }
     })
 }
 
@@ -891,6 +925,8 @@ pub fn State.recall(mut s: State) needs { std.sys.Fs } {
     s.on_top = p.on_top
     s.fit = p.fit
     s.gestures = p.gestures
+    s.vim_on = p.vim
+    if s.vim_on { s.vim.rows = true; s.vim.lists = true }
     s.pins = p.pins.clone()
     s.mode = if p.mode == 1 { .Split } else if p.mode == 2 { .Read } else { .Write }
     s.beside = p.beside
@@ -950,6 +986,8 @@ fn State.run(mut s: State, cmd: Cmd) needs { ui.WindowHost, chum.Mac, std.sys.Fs
             s.buf.delete(s.laid.page, .Left)
         }
         .SelectAll => { s.buf.select_all(); return }
+        // A Vim command is undone whole.
+        .Undo | .Redo if s.block() => { s.vim.reset(mut s.buf); s.press(if cmd is .Undo { 'u' } else { 18 }); return }
         .Undo => s.buf.undo_last()
         .Redo => s.buf.redo_last()
         .Bold => s.buf.toggle_mark("**")
@@ -970,7 +1008,7 @@ fn State.run(mut s: State, cmd: Cmd) needs { ui.WindowHost, chum.Mac, std.sys.Fs
             if found.is_empty() { return }
             s.buf.toggle_box(found[0].box)
         }
-        .New => { s.new_note(); return }
+        .New => { s.new_note(); s.begin_typing(); return }
         .Today => { s.today(); return }
         .Pin => {
             let name = s.name_of(s.path)
@@ -1039,6 +1077,12 @@ fn State.run(mut s: State, cmd: Cmd) needs { ui.WindowHost, chum.Mac, std.sys.Fs
             s.remember()
             return
         }
+        .Vim => {
+            s.set_vim(!s.vim_on)
+            s.remember()
+            s.tell(if s.vim_on { "Vim keys are on" } else { "Vim keys are off" })
+            return
+        }
         .Quit => { s.save(); s.quit = true; return }
         .Focus => {
             s.focus = match s.focus { .Off => .Sentence, .Sentence => .Paragraph, .Paragraph => .Off }
@@ -1079,7 +1123,7 @@ priv fn State.copy_line(mut s: State) needs { ui.WindowHost } {
 }
 
 /// Hides the note and gives the keyboard back to the app before it.
-priv fn State.put_away(mut s: State) needs { chum.Mac, std.sys.Fs, std.sys.Clock } {
+fn State.put_away(mut s: State) needs { chum.Mac, std.sys.Fs, std.sys.Clock } {
     s.save()
     s.remember()
     chum.Mac.hide()
@@ -1140,6 +1184,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Window
     apply(mut s, move msg, mut cmds)
     s.lay()
     s.typeset()
+    s.settle()
     s.catch_up()
     if s.proof_at == 0 { s.proof_at = ui.WindowHost.now_ns() }
 }
@@ -1190,7 +1235,7 @@ priv fn State.next_typo(mut s: State) needs { ui.WindowHost, chum.Mac, std.sys.F
 }
 
 /// Shows the menu for the selection at a point on the page, and does what's chosen.
-priv fn State.open_menu(mut s: State, x: f32, y: f32) needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
+fn State.open_menu(mut s: State, x: f32, y: f32) needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
     let sel = s.buf.selection()
     let wrong = s.typos.contains(sel)
     let guesses: str = ""
@@ -1263,12 +1308,18 @@ priv fn apply(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
     match msg {
         .Dropped => { let _ = s.collect(2) }
         .Run { cmd } => { s.compose = ""; s.run(cmd) }
+        .Press { key } => { s.compose = ""; s.press(key) }
+        .Type { text } if s.vim_on => {
+            s.compose = ""
+            for ch in text.chars() { s.press(ch) }
+        }
         .Type { text } => {
             s.compose = ""
             s.buf.write(s.laid.page, text, true)
             s.touched()
             s.reveal(true)
         }
+        .Compose { .. } if s.block() => ()
         .Compose { text, caret } => {
             if !text.is_empty() && s.buf.has_selection() { let _ = s.buf.cut(); s.touched() }
             s.compose = text.clone()
@@ -1454,6 +1505,8 @@ fn State.spot(s: State, at: u64) -> ui.Rect {
 
 /// Where the caret is in the window, so accents and input methods open beside it.
 pub fn State.ime(s: State) -> ui.ImeCursor {
+    // Vim's commands are keys, so nothing should be composed out of them.
+    if s.block() { return ui.ImeCursor.inactive() }
     let at = s.spot(s.buf.at)
     ui.ImeCursor.at(ui.Rect.new(s.side_w() + at.x, at.y, at.w, at.h), 0, 0)
 }
@@ -1466,7 +1519,7 @@ pub fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         motion: if s.calm { .Reduced } else { .Full }
     })
     sh.on_change { info => .Window { info } }
-    if s.focused && s.page_on && s.blinks < BLINKS && !s.buf.has_selection() { sh.at("blink", s.blink_at, .Blink) }
+    if s.focused && s.page_on && s.blinks < BLINKS && !s.buf.has_selection() && !s.block() { sh.at("blink", s.blink_at, .Blink) }
     if s.save_at is .Some(at) { sh.at("save", at, .SaveDue) }
     if s.notice is .Some(n) { sh.at("notice", n.until, .NoticeDone) }
     if s.unproofed is .Some(_) { sh.at("proof", s.proof_at, .ProofDue) }

@@ -1,0 +1,418 @@
+/// The commands that start with `:`.
+namespace chum.vim
+
+/// Keys that `:normal` types on each line from `line` to `last`, counting from 0. Without a range, it
+/// types them once, where the cursor is.
+priv struct Norm {
+    keys: Vec<u32>
+    line: u64
+    last: u64
+    ranged: bool
+}
+
+/// The last `:s`, for `&` to do again.
+priv struct Sub {
+    find: str
+    put: str
+    flags: str = ""
+}
+
+priv struct Line {
+    text: str
+    at: u64 = 0
+}
+
+priv fn Line.more(l: Line) -> bool { l.at < l.text.len() }
+
+priv fn Line.peek(l: Line) -> u8 { if l.at < l.text.len() { l.text.byte(l.at) } else { 0 } }
+
+/// Passes one character.
+priv fn Line.skip(mut l: Line) { if l.at < l.text.len() { l.at += std.text.decode_char(l.text, l.at).len } }
+
+priv fn Line.spaces(mut l: Line) { while is_blank(l.peek()) { l.at += 1 } }
+
+/// Reads one line number, such as `12`, `.`, `$`, `'a` or `/word/`, with any `+1` after it.
+/// Lines count from 1, and 0 means before the first.
+fn Vim.address(mut v: Vim, t: str, mut l: Line, from: u64) -> Option<u64> {
+    l.spaces()
+    let b = l.peek()
+    let out: Option<i64> = .None
+    if b >= '0' && b <= '9' { out = .Some(l.digits().to_i64()) }
+    else if b == '.' { l.at += 1; out = .Some(from.to_i64()) }
+    else if b == '$' { l.at += 1; out = .Some(last_line(t).to_i64() + 1) }
+    else if b == '\'' {
+        l.at += 1
+        let name = l.peek().to_u32()
+        l.skip()
+        let s: Option<Spot> = if name >= 'A' && name <= 'Z' { if v.marks.lookup(name) is .Some(j) && j.note == v.note { .Some(j.spot) } else { .None } } else { v.page.marks.lookup(name) }
+        out = .Some(s?.line.to_i64() + 1)
+    } else if b == '/' || b == '?' {
+        let typed = l.text[l.at + 1..].clone()
+        let (pat, tail) = split_search(typed, b)
+        l.at = l.text.len() - (if tail is .Some(x) { x.len() } else { 0 })
+        if !pat.is_empty() { v.search = Search { text: pat.clone(), back: b == '?' } }
+        let p = compile(v.search.text, true, false)?
+        let hits = p.all(t)
+        if hits.is_empty() { return .None }
+        let lo = line_start(t, from.saturating_sub(1))
+        let at = if b == '/' { line_hi(t, lo).to_i64() - (if line_hi(t, lo) > lo { 1 } else { 0 }) } else { lo.to_i64() }
+        out = .Some(line_no(t, hits[step_hit(t, hits, at, b == '?', false).0].lo()).to_i64() + 1)
+    }
+    while l.peek() == '+' || l.peek() == '-' {
+        let minus = l.peek() == '-'
+        l.at += 1
+        let k = if l.peek() >= '0' && l.peek() <= '9' { l.digits().to_i64() } else { 1 }
+        out = .Some((out ?? from.to_i64()) + (if minus { 0 - k } else { k }))
+    }
+    let n = out?
+    if n < 0 { .None } else { .Some(n.to_u64()) }
+}
+
+priv fn Line.digits(mut l: Line) -> u64 {
+    let n: u64 = 0
+    while l.peek() >= '0' && l.peek() <= '9' { n = std.num.min(n * 10 + (l.peek() - '0').to_u64(), 99_999_999); l.at += 1 }
+    n
+}
+
+/// Runs a line typed after `:`.
+fn Vim.ex(mut v: Vim, mut b: chum.edit.Buffer, typed: str, c: Cmd) -> Ask {
+    let l = Line { text: typed.trim().clone() }
+    while l.peek() == ':' { l.at += 1 }
+    if !l.more() { return .None }
+    let here = line_no(b.text, v.cur) + 1
+    let end = last_line(b.text) + 1
+    let lo = here
+    let hi = here
+    let ranged = false
+    let two = false
+    if c.key == ':' { v.last_ex = l.text.clone() }
+    if l.peek() == '%' { l.at += 1; lo = 1; hi = end; ranged = true } else {
+        let start = l.at
+        let first = v.address(b.text, mut l, here)
+        if first is .Some(n) { lo = n; hi = n; ranged = true } else if l.at > start { return .Tell { text: "There’s no such line" } }
+        l.spaces()
+        while l.peek() == ',' || l.peek() == ';' {
+            if l.peek() == ';' { here = hi }
+            l.at += 1
+            lo = hi
+            l.spaces()
+            let from = l.at
+            let next = v.address(b.text, mut l, here)
+            if next is .None && l.at > from { return .Tell { text: "There’s no such line" } }
+            hi = next ?? here
+            ranged = true
+            two = true
+            l.spaces()
+        }
+    }
+    if lo > hi { let x = lo; lo = hi; hi = x }
+    l.spaces()
+    if !l.more() {
+        // Just a line number goes to it.
+        if !ranged { return .None }
+        let want = v.column_now(b.text)
+        v.cur = at_column(b.text, line_start(b.text, std.num.clamp(hi, 1, end) - 1), want, false)
+        v.want = .Some(want)
+        return .None
+    }
+    let from = l.at
+    if (l.peek() >= 'a' && l.peek() <= 'z') || (l.peek() >= 'A' && l.peek() <= 'Z') {
+        while (l.peek() >= 'a' && l.peek() <= 'z') || (l.peek() >= 'A' && l.peek() <= 'Z') {
+            // `:s` and `:g` can have a letter straight after them only as part of a longer name.
+            l.at += 1
+        }
+    } else { l.skip() }
+    let name = l.text[from..l.at].clone()
+    if l.peek() == '!' { l.at += 1 }
+    if name.starts_with("m'") { name = "m" }
+    let rest = l.text[l.at..].clone()
+    let arg = rest.trim().clone()
+    let last = std.num.clamp(hi, 1, end)
+    let first = std.num.clamp(lo, 1, end)
+    if hi > end { return .Tell { text: "There’s no line $hi" } }
+    match name {
+        "w" | "write" | "up" | "update" => return .Save
+        "q" | "quit" | "qa" | "wq" | "x" | "xit" | "wqa" | "xa" | "clo" | "close" | "exit" => return .Hide
+        "e" | "edit" | "ls" | "buffers" | "b" | "buffer" | "files" | "Ex" | "Explore" => return .Browse
+        "bn" | "bnext" | "bp" | "bprevious" => { return if v.other.is_empty() { v.fail() } else { v.held = .Some(Cmd {}); .Visit { note: v.other.clone() } } }
+        "noh" | "nohl" | "nohlsearch" => { v.lit = false; return .None }
+        "u" | "undo" => return v.undo(mut b, true, 1)
+        "red" | "redo" => return v.undo(mut b, false, 1)
+        "ju" | "jumps" | "marks" | "reg" | "registers" | "di" | "changes" => return .Tell { text: v.listing(name) }
+        "ma" | "mark" | "k" => {
+            if arg.is_empty() { return v.fail() }
+            let at = v.cur
+            v.cur = line_start(b.text, last - 1)
+            let ask = v.set_mark(b.text, arg.byte(0).to_u32())
+            v.cur = at
+            return ask
+        }
+        "d" | "delete" | "y" | "yank" | "j" | "join" | ">" | "<" => {
+            let word = Line { text: arg }
+            let reg: u32 = 0
+            if (word.peek() >= 'a' && word.peek() <= 'z') || (word.peek() >= 'A' && word.peek() <= 'Z') || word.peek() == '+' || word.peek() == '"' { reg = word.peek().to_u32(); word.at += 1; word.spaces() }
+            let shifts: u64 = 1
+            while word.peek() == '>' || word.peek() == '<' { shifts += 1; word.at += 1 }
+            word.spaces()
+            if word.peek() >= '1' && word.peek() <= '9' { let n = word.digits(); first = last; last = std.num.min(end, first + n - 1) }
+            return v.ex_lines(mut b, name, first, last, reg, ranged, two, shifts)
+        }
+        "t" | "co" | "copy" | "m" | "move" => {
+            let to = Line { text: arg }
+            let .Some(dest) = v.address(b.text, mut to, line_no(b.text, v.cur) + 1) else { return .Tell { text: "Where to? Try :$name 0" } }
+            if dest > end { return .Tell { text: "There’s no line $dest" } }
+            return v.ex_carry(mut b, first, last, dest, name == "m" || name == "move")
+        }
+        "s" | "substitute" | "&" => return v.ex_sub(mut b, first, last, rest, name == "&")
+        "g" | "global" | "v" | "vglobal" => return v.ex_global(mut b, if ranged { first } else { 1 }, if ranged { last } else { end }, rest, name.starts_with("v"))
+        "norm" | "normal" => {
+            v.norm = .Some(Norm { keys: keys_of(rest.trim_start()), line: first - 1, last: last - 1, ranged })
+            return .None
+        }
+        _ => ()
+    }
+    .Tell { text: "Chum doesn’t know :$name" }
+}
+
+/// Short lists of what Vim remembers.
+fn Vim.listing(v: Vim, name: str) -> str {
+    let out: str = ""
+    if name == "marks" {
+        for k in v.page.marks.keys() { if k >= 'a' && k <= 'z' { std.text.push_scalar(mut out, k); out.push(" ${(v.page.marks.lookup(k) ?? Spot { line: 0, col: 0 }).line + 1}  ") } }
+        for k in v.marks.keys() { std.text.push_scalar(mut out, k); out.push("  ") }
+        return if out.is_empty() { "No marks" } else { out.trim().clone() }
+    }
+    if name.starts_with("reg") || name == "di" {
+        for k in v.regs.keys() { std.text.push_scalar(mut out, k); let r = v.regs.lookup(k) ?? Reg {}; let bit: str = r.text[..r.text.floor_char_boundary(std.num.min(r.text.len(), 12))].clone(); out.push(" ${bit.replace("\n", "↩")}  ") }
+        return if out.is_empty() { "Nothing in the registers" } else { out.trim().clone() }
+    }
+    if name == "changes" { "${v.page.changes.len()} changes" } else { "${v.jumps.len()} jumps" }
+}
+
+/// `:d`, `:y`, `:j`, `:>` and `:<`.
+fn Vim.ex_lines(mut v: Vim, mut b: chum.edit.Buffer, name: str, first: u64, last: u64, reg: u32, ranged: bool, two: bool, shifts: u64) -> Ask {
+    let lo = line_start(b.text, first - 1)
+    let hi = line_hi(b.text, line_start(b.text, last - 1))
+    if name.starts_with("y") {
+        let text = b.text[lo..hi].clone()
+        if reg == '+' { return .Copy { text: "$text\n" } }
+        v.set_reg(if reg == 0 { '0' } else { reg }, text, true)
+        return .None
+    }
+    let dot = v.dot.clone()
+    let want = v.column_now(b.text)
+    let keep: Option<u64> = .None
+    if !name.starts_with("j") { v.jump_from_here(b.text) }
+    // It starts from the first of the lines, in the column the cursor was keeping to.
+    let col = v.cur - line_lo(b.text, v.cur)
+    v.cur = at_column(b.text, lo, want, false)
+    if name.starts_with("j") {
+        let n = if ranged && last > first { last - first + 1 } else { 2 }
+        if last == first && (two || hi >= b.text.len()) {
+            v.cur = place(b.text, Spot { line: first - 1, col })
+            return v.fail()
+        }
+        v.begin(mut b)
+        v.join(mut b, lo, n, true)
+        v.end(mut b, lo)
+        v.cur = first_word(b.text, v.cur)
+    } else if name == ">" || name == "<" {
+        col = v.cur - lo
+        keep = .Some(want)
+        let chunk = b.text[lo..hi].clone()
+        let was = chunk.split("\n")
+        v.begin(mut b)
+        v.indent(mut b, lo, hi, name == ">", shifts, false)
+        v.end(mut b, lo)
+        // It ends up on the last line, as far along as the last indent that changed.
+        for i in 0..was.len() {
+            let at = line_start(b.text, first - 1 + i)
+            if was[i].is_empty() { col = 0 } else if b.text[at..line_hi(b.text, at)] != was[i] { col = indent_end(b.text, at) - at }
+        }
+        v.cur = place(b.text, Spot { line: last - 1, col })
+    } else {
+        if v.hollow && b.text.is_empty() { return .None }
+        v.file_deleted(reg, b.text[lo..hi].clone(), true, last > first, false)
+        v.begin(mut b)
+        v.remove(mut b, Area { lo, hi, lines: true, tall: last > first, at: lo }, lo, hi)
+        v.end(mut b, v.cur)
+    }
+    v.dot = dot
+    v.want = keep
+    .None
+}
+
+/// `:t` and `:m`: copies or moves lines to below line `dest`.
+fn Vim.ex_carry(mut v: Vim, mut b: chum.edit.Buffer, first: u64, last: u64, dest: u64, away: bool) -> Ask {
+    let lines = b.text.split("\n")
+    if away && dest >= first && dest < last { return .Tell { text: "Those lines can’t go inside themselves" } }
+    let out: Vec<str> = []
+    let took: Vec<str> = []
+    for i in first - 1..last { took.push(lines[i].clone()) }
+    let landed: u64 = 0
+    if dest == 0 { for l in took { out.push(l.clone()) }; landed = out.len() }
+    for i in 0..lines.len() {
+        if !(away && i + 1 >= first && i < last) { out.push(lines[i].clone()) }
+        if i + 1 == dest { for l in took { out.push(l.clone()) }; landed = out.len() }
+    }
+    let want = v.column_now(b.text)
+    let col = v.cur - line_lo(b.text, v.cur)
+    v.cur = if dest == 0 { 0 } else { place(b.text, Spot { line: dest - 1, col }) }
+    v.begin(mut b)
+    b.rewrite(std.text.join(out, "\n"))
+    v.cur = at_column(b.text, line_start(b.text, landed - 1), want, false)
+    v.end(mut b, v.cur)
+    v.want = .None
+    .None
+}
+
+/// Reads `/find/put/flags`.
+priv fn read_sub(rest: str) -> Option<Sub> {
+    if rest.is_empty() { return .None }
+    let mark = rest.byte(0)
+    if mark >= 0x80 || (mark >= 'a' && mark <= 'z') || (mark >= 'A' && mark <= 'Z') || mark == '\\' || mark == '"' || mark == '|' || is_blank(mark) { return .None }
+    let parts: Vec<str> = []
+    let now: str = ""
+    let i: u64 = 1
+    while i < rest.len() {
+        let d = std.text.decode_char(rest, i)
+        if d.c == '\\' && i + 1 < rest.len() {
+            let e = std.text.decode_char(rest, i + 1)
+            if !(rest.byte(i + 1) == mark && mark != '&') { now.push("\\") }
+            now.push(rest[i + 1..i + 1 + e.len])
+            i += 1 + e.len
+            continue
+        }
+        if rest.byte(i) == mark && parts.len() < 2 { parts.push(std.mem.replace(mut now, "")) } else { now.push(rest[i..i + d.len]) }
+        i += d.len
+    }
+    parts.push(now)
+    while parts.len() < 3 { parts.push("") }
+    .Some(Sub { find: parts[0].clone(), put: parts[1].clone(), flags: parts[2].trim().clone() })
+}
+
+/// Fills in `&`, `\1` and the like for one match.
+priv fn filled(t: str, put: str, h: Hit) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    // Whether the next letter, or everything until `\E`, changes case.
+    let one: u8 = 0
+    let all: u8 = 0
+    while i < put.len() {
+        let d = std.text.decode_char(put, i)
+        let bit = put[i..i + d.len].clone()
+        i += d.len
+        if d.c == '&' { bit = t[h.lo()..h.hi()].clone() }
+        else if d.c == '\\' && i < put.len() {
+            let e = std.text.decode_char(put, i)
+            i += e.len
+            bit = put[i - e.len..i].clone()
+            if e.c >= '0' && e.c <= '9' {
+                let g = (e.c - '0').to_u64()
+                bit = if g == 0 { t[h.lo()..h.hi()].clone() } else if g * 2 + 1 < h.slots.len() && h.slots[g * 2] is .Some(a) && h.slots[g * 2 + 1] is .Some(z) { t[a..z].clone() } else { "" }
+            } else if e.c == 'r' || e.c == 'n' { bit = "\n" } else if e.c == 't' { bit = "\t" }
+            else if e.c == 'u' || e.c == 'l' { one = put.byte(i - 1); continue }
+            else if e.c == 'U' || e.c == 'L' { all = put.byte(i - 1); continue }
+            else if e.c == 'E' || e.c == 'e' { all = 0; continue }
+        }
+        if bit.is_empty() { continue }
+        if all == 'U' { bit = std.text.upper(bit) } else if all == 'L' { bit = std.text.lower(bit) }
+        if one != 0 {
+            let f = std.text.decode_char(bit, 0).len
+            bit = "${if one == 'u' { std.text.upper(bit[..f]) } else { std.text.lower(bit[..f]) }}${bit[f..]}"
+            one = 0
+        }
+        out.push(bit)
+    }
+    out
+}
+
+/// `:s`, or with `again`, the last one over again.
+fn Vim.ex_sub(mut v: Vim, mut b: chum.edit.Buffer, first: u64, last: u64, rest: str, again: bool) -> Ask {
+    let old = v.last_sub.clone()
+    let fresh = if again { Option<Sub>.None } else { read_sub(rest) }
+    if fresh is .None && old is .None { return .Tell { text: "Try :s/find/replace/" } }
+    let s: Sub = if fresh is .Some(x) { x.clone() } else { Sub { flags: rest.trim().clone(), ..old ?? Sub { find: "", put: "" } } }
+    if s.put == "~" { s.put = if old is .Some(x) { x.put.clone() } else { "" } }
+    if s.flags.starts_with("&") { s.flags = "${if old is .Some(x) { x.flags.clone() } else { "" }}${s.flags[1..]}" }
+    if s.find.is_empty() { s.find = v.search.text.clone() }
+    if s.find.is_empty() { return v.fail() }
+    v.last_sub = .Some(s.clone())
+    v.search = Search { text: s.find.clone() }
+    v.lit = true
+    let fold = s.flags.contains("i")
+    let .Some(p) = compile(s.find, !s.flags.contains("I"), fold) else { return .Tell { text: "That pattern isn’t complete" } }
+    let every = s.flags.contains("g")
+    let lo = line_start(b.text, first - 1)
+    let hi = line_hi(b.text, line_start(b.text, last - 1))
+    let out: str = ""
+    let at = lo
+    let n: u64 = 0
+    let line = lo
+    let changed = lo
+    let begun = lo
+    while line <= hi {
+        let hits: Vec<Hit> = []
+        if line >= at { p.on_line(b.text, line, mut hits) }
+        let done = false
+        for h in hits {
+            // Nothing can match just after a match.
+            if h.lo() < at || (done && h.lo() == at && h.hi() == at) { continue }
+            done = true
+            if n == 0 { begun = line }
+            out.push(b.text[at..h.lo()])
+            out.push(filled(b.text, s.put, h))
+            at = h.hi()
+            n += 1
+            changed = lo + out.len()
+            if !every { break }
+        }
+        let end = line_hi(b.text, line)
+        if end >= hi { break }
+        line = end + 1
+    }
+    if n == 0 { return .Tell { text: "No match for “${s.find}”" } }
+    if s.flags.contains("n") { return .Tell { text: if n == 1 { "1 match" } else { "$n matches" } } }
+    if at < hi { out.push(b.text[at..hi]) }
+    let stop = std.num.max(hi, at)
+    v.jump_from_here(b.text)
+    v.cur = begun
+    v.begin(mut b)
+    b.swap(chum.edit.Span { lo, hi: stop }, out, lo)
+    v.cur = first_word(b.text, line_lo(b.text, std.num.min(changed, b.text.len())))
+    v.end(mut b, line_lo(b.text, v.cur))
+    v.want = .None
+    if n > 2 { .Tell { text: "Replaced $n matches" } } else { .None }
+}
+
+/// `:g` and `:v`, with `d` or `s`.
+fn Vim.ex_global(mut v: Vim, mut b: chum.edit.Buffer, first: u64, last: u64, rest: str, not: bool) -> Ask {
+    if rest.is_empty() { return v.fail() }
+    let typed = rest[1..].clone()
+    let (pat, tail) = split_search(typed, rest.byte(0))
+    let does = (tail ?? "").trim().clone()
+    let find = if pat.is_empty() { v.search.text.clone() } else { pat }
+    let .Some(p) = compile(find, true, false) else { return .Tell { text: "That pattern isn’t complete" } }
+    v.search = Search { text: find.clone() }
+    let old = v.last_sub.clone()
+    if old is .Some(x) { v.last_sub = .Some(Sub { find: find.clone(), put: x.put.clone(), flags: x.flags.clone() }) }
+    v.lit = true
+    let picked: Vec<u64> = []
+    for n in first..last + 1 {
+        let hits: Vec<Hit> = []
+        p.on_line(b.text, line_start(b.text, n - 1), mut hits)
+        if hits.is_empty() == not { picked.push(n) }
+    }
+    if picked.is_empty() { return .Tell { text: "No match for “$find”" } }
+    if !(does.starts_with("d") || does.starts_with("s")) { return .Tell { text: "After :g, Chum can only do d or s" } }
+    v.jump_from_here(b.text)
+    // Each change can move the lines after it up or down.
+    let lines = last_line(b.text)
+    for n in picked {
+        let at = n + last_line(b.text) - lines
+        if does.starts_with("d") { let _ = v.ex_lines(mut b, "d", at, at, 0, true, false, 1) } else { let _ = v.ex_sub(mut b, at, at, does[1..].clone(), false) }
+    }
+    v.cur = std.num.min(v.cur, b.text.len())
+    v.want = .None
+    if picked.len() > 2 { .Tell { text: "Changed ${picked.len()} lines" } } else { .None }
+}

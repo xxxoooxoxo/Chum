@@ -2,6 +2,7 @@
 /// Selections are byte offsets on grapheme boundaries.
 namespace chum.edit
 
+/// How many undo steps to keep.
 priv const HISTORY: u64 = 500
 
 @derive(Copy, Eq, Show)
@@ -16,13 +17,34 @@ priv struct Caret {
     at: u64
 }
 
-/// One undoable change: `old` at byte `at` became `new`.
+/// One undoable change: `old` at byte `at` became `new`. Changes in one group undo together in Vim.
 priv struct Change {
     at: u64
     old: str
     new: str
     before: Caret
     after: Caret
+    group: u64
+}
+
+/// Lines that came or went: `cut` line breaks after line `line` became `add`. `whole` means the
+/// lines went from their very start, rather than joining the one before.
+@derive(Copy, Eq, Show)
+pub struct Shift {
+    pub line: u64
+    pub cut: u64
+    pub add: u64
+    pub whole: bool
+}
+
+/// What undoing or redoing a group did: the bytes it changed, where the caret had been, and which
+/// group it was.
+@derive(Copy, Eq, Show)
+pub struct Undone {
+    pub lo: u64
+    pub hi: u64
+    pub before: u64
+    pub group: u64
 }
 
 @derive(Copy, Eq, Show)
@@ -62,6 +84,12 @@ pub struct Buffer {
     priv redo: Vec<Change> = []
     /// Whether the next typed letter joins the last undo step.
     priv typing: bool = false
+    /// The current group of changes, and whether new ones keep joining it.
+    pub group: u64 = 0
+    priv held: bool = false
+    /// Whether to note in `shifts` how lines move, so that Vim's marks can follow them.
+    pub watched: bool = false
+    pub shifts: Vec<Shift> = []
 }
 
 pub fn Buffer.new(move text: str) -> Buffer {
@@ -125,6 +153,7 @@ priv fn replace(mut b: Buffer, s: Span, new: str, after: Caret, join: bool) {
     let old = b.text[s.lo..s.hi].clone()
     if old == new { return }
     let before = Caret { anchor: b.anchor, at: b.at }
+    b.shift(s.lo, old, new)
     b.text = splice(b.text, s.lo, s.hi - s.lo, new)
     b.rev += 1
     b.last = Splice { at: s.lo, cut: s.hi - s.lo, add: new.len() }
@@ -137,10 +166,69 @@ priv fn replace(mut b: Buffer, s: Span, new: str, after: Caret, join: bool) {
         b.undo[n - 1].new.push(new)
         b.undo[n - 1].after = after
     } else {
-        if n >= HISTORY { let _ = try b.undo.remove(0) }
-        b.undo.push(Change { at: s.lo, old: move old, new: new.clone(), before, after })
+        if !b.held { b.group += 1 }
+        if n >= HISTORY && b.undo[n - 1].group != b.group {
+            // Forget the oldest step once there are too many, and all of it, so undo never stops halfway.
+            let steps: u64 = 1
+            for i in 1..n { if b.undo[i].group != b.undo[i - 1].group { steps += 1 } }
+            let first = b.undo[0].group
+            if steps >= HISTORY { b.undo.retain { c => c.group != first } }
+        }
+        b.undo.push(Change { at: s.lo, old: move old, new: new.clone(), before, after, group: b.group })
     }
     b.typing = join
+}
+
+/// Notes how the lines move when `old` at byte `at` becomes `new`.
+priv fn Buffer.shift(mut b: Buffer, at: u64, old: str, new: str) {
+    if !b.watched { return }
+    let cut = old.count("\n")
+    let add = new.count("\n")
+    if cut == 0 && add == 0 { return }
+    // Lines at the end of the note go with the break before them.
+    if cut > 0 && add == 0 && old.byte(0) == '\n' && at + old.len() == b.text.len() {
+        b.shifts.push(Shift { line: b.text[..at].count("\n") + 1, cut, add, whole: true })
+        return
+    }
+    let first = at == 0 || b.text.byte(at - 1) == '\n'
+    b.shifts.push(Shift { line: b.text[..at].count("\n"), cut, add, whole: first && (cut == 0 || old.ends_with("\n")) && (add == 0 || new.ends_with("\n")) })
+}
+
+/// Makes every change until `release` one group: a new one, or with `join`, the last one.
+pub fn Buffer.hold(mut b: Buffer, join: bool) {
+    if !join { b.group += 1 }
+    b.held = true
+    b.typing = false
+}
+
+pub fn Buffer.release(mut b: Buffer) { b.held = false; b.typing = false }
+
+/// Replaces `s` with `new` and puts the caret at `to`, in the new text's offsets. A place inside a
+/// letter counts as the letter's start, so no command can split one.
+pub fn Buffer.swap(mut b: Buffer, s: Span, new: str, to: u64) {
+    let hi = b.text.floor_char_boundary(std.num.min(s.hi, b.text.len()))
+    let lo = b.text.floor_char_boundary(std.num.min(s.lo, hi))
+    replace(mut b, Span { lo, hi }, new, Caret { anchor: to, at: to }, false)
+    b.place(b.text.floor_char_boundary(std.num.min(to, b.text.len())), false)
+}
+
+/// Undoes or redoes the last group of changes.
+pub fn Buffer.step_group(mut b: Buffer, back: bool) -> Option<Undone> {
+    let left = if back { b.undo.len() } else { b.redo.len() }
+    if left == 0 { return .None }
+    let group = if back { b.undo[left - 1].group } else { b.redo[left - 1].group }
+    let out = Undone { lo: std.u64.MAX, hi: 0, before: 0, group }
+    loop {
+        let n = if back { b.undo.len() } else { b.redo.len() }
+        if n == 0 || (if back { b.undo[n - 1].group } else { b.redo[n - 1].group }) != group { break }
+        // Undoing reaches the group's first change last, and redoing reaches it first.
+        if back || out.lo == std.u64.MAX { out.before = if back { b.undo[n - 1].before.at } else { b.redo[n - 1].before.at } }
+        if back { b.undo_last() } else { b.redo_last() }
+        let c = b.last
+        out.hi = if out.lo == std.u64.MAX { c.at + c.add } else { std.num.max(if out.hi >= c.at + c.cut { out.hi + c.add - c.cut } else { c.at + c.add }, c.at + c.add) }
+        out.lo = std.num.min(out.lo, c.at)
+    }
+    .Some(out)
 }
 
 priv fn replace_selection(mut b: Buffer, new: str, join: bool) {
@@ -235,6 +323,16 @@ priv fn next_mark(mark: str) -> str {
     let open = rest.replace("[x]", "[ ]")
     out.push(open.replace("[X]", "[ ]"))
     out
+}
+
+/// What a new line beside `line` should open with: the next list marker or a quote's mark, or
+/// nothing if `line` isn't one or has no words.
+pub fn list_mark(line: str, above: bool) -> str {
+    let mark = if line.starts_with("> ") { 2 } else { chum.flow.item_mark(line) }
+    if mark == 0 || line[mark..].trim().is_empty() { return "" }
+    // A numbered item above this one takes its number.
+    let open = line[..mark].clone()
+    if above { open.replace("[x]", "[ ]").replace("[X]", "[ ]") } else { next_mark(open) }
 }
 
 /// Return: continues a list or quote, and ends it when its line is empty.
@@ -515,6 +613,7 @@ pub fn Buffer.link(mut b: Buffer, url: str) {
 
 pub fn Buffer.undo_last(mut b: Buffer) {
     let .Some(c) = (try b.undo.pop()).ok() else { return }
+    b.shift(c.at, c.new, c.old)
     b.text = splice(b.text, c.at, c.new.len(), c.old)
     b.rev += 1
     b.last = Splice { at: c.at, cut: c.new.len(), add: c.old.len() }
@@ -527,6 +626,7 @@ pub fn Buffer.undo_last(mut b: Buffer) {
 
 pub fn Buffer.redo_last(mut b: Buffer) {
     let .Some(c) = (try b.redo.pop()).ok() else { return }
+    b.shift(c.at, c.old, c.new)
     b.text = splice(b.text, c.at, c.old.len(), c.new)
     b.rev += 1
     b.last = Splice { at: c.at, cut: c.old.len(), add: c.new.len() }

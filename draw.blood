@@ -237,7 +237,9 @@ priv fn paint_page(s: State, mut v: ui.View<Msg>, text: str, p: chum.flow.Page, 
         let font = ui.Font.sized(s.size, FACE)
         let _ = v.paint_text("Start writing", ui.PaintText { at: ui.Rect.new(g.left, TOP - scroll, g.unit * 40.0, g.line), color: c.dim, font })
     }
-    if s.focused && s.page_on && !s.rendered() && !s.buf.has_selection() && caret > 0.0 {
+    let block = s.block()
+    if s.focused && s.page_on && !s.rendered() && (block || (!s.buf.has_selection() && caret > 0.0)) {
+        if block { at = s.vim.cur }
         let row = p.row_at(at)
         let r = p.rows[row]
         let file = p.paras[r.para].block is .Attachment
@@ -247,7 +249,10 @@ priv fn paint_page(s: State, mut v: ui.View<Msg>, text: str, p: chum.flow.Page, 
         let line = if file { row_y(cards, g.line, row + 1) - top } else { g.line }
         let tall = if file { line - 12.0 } else { std.f32.round(s.size * 1.3) }
         let y = TOP + top - scroll + (line - tall) / 2.0
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 1.25, y, 2.5, tall), fill: c.caret.with_alpha(caret), radius: 1.25 })
+        if block && !file {
+            let wide = if at < r.end { chum.grid.next(text, at).units } else { chum.grid.CELL }
+            paint_block(s, mut v, c, x, y, wide.to_f32() * g.unit, tall)
+        } else { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 1.25, y, 2.5, tall), fill: c.caret.with_alpha(if block { 1.0 } else { caret }), radius: 1.25 }) }
     }
     let k = card_index(cards, first)
     while k < cards.len() && cards[k].row < last {
@@ -258,6 +263,13 @@ priv fn paint_page(s: State, mut v: ui.View<Msg>, text: str, p: chum.flow.Page, 
         k += 1
     }
     emoji_nodes(mut v, emoji)
+}
+
+/// Vim's cursor: a block over a character, or a line under it in Replace mode.
+priv fn paint_block(s: State, mut v: ui.View<Msg>, c: Palette, x: f32, y: f32, w: f32, h: f32) {
+    let low = s.vim.mode is .Replace
+    let at = if low { ui.Rect.new(x, y + h - 3.0, w, 3.0) } else { ui.Rect.new(x, y, w, h) }
+    let _ = v.paint_rect(ui.PaintRect { at, fill: c.caret.with_alpha(if low { 1.0 } else { 0.45 }), radius: if low { 0.0 } else { 2.0 } })
 }
 
 priv fn grouped(n: u64) -> str {
@@ -307,7 +319,7 @@ priv fn fit(mut v: ui.View<Msg>, text: str, font: ui.Font, w: f32) -> str {
 priv fn match_label(s: State, marks: Vec<chum.edit.Span>) -> str {
     let sel = s.buf.selection()
     let n = marks.len()
-    for i in 0..n { if marks[i] == sel { return "${i + 1} of $n" } }
+    for i in 0..n { if marks[i] == sel || (s.vim_on && marks[i].lo == s.eye()) { return "${i + 1} of $n" } }
     if n == 0 { "No matches" } else if n == 1 { "1 match" } else { "$n matches" }
 }
 
@@ -581,7 +593,16 @@ priv fn draw_frame(s: State, mut v: ui.View<Msg>, c: Palette, chrome: f32) {
         v.text("title", fit(mut v, shown, ui.Font.sized(13.0, ui.FACE_MEDIUM), 280.0), name)
     }
     v.space()
-    v.row("foot", ui.Box { h: .Fixed(FOOT) }) { mut v =>
+    v.row("foot", ui.Box { h: .Fixed(FOOT), align: .Center }) { mut v =>
+        if s.vim_on && s.vim.prompting() {
+            // A search or command takes the footer over while it's typed.
+            let ink = v.style(ui.Style { color: .Some(c.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(14.0, 0.0) })
+            v.text("prompt", "${s.vim.pending()}▏", ink)
+            v.space()
+            if !s.laid.sought.is_empty() { v.text("found", match_label(s, s.laid.marks), label) }
+            v.rect("end", ui.Box { w: .Fixed(8.0), h: .Fixed(1.0) })
+            return
+        }
         v.row("tools", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: fade }) { mut v =>
             icon_button(mut v, "sidebar", "sidebar.left", c, .Sidebar)
             // The narrowest notes only have room for one of these.
@@ -630,12 +651,14 @@ priv fn draw_frame(s: State, mut v: ui.View<Msg>, c: Palette, chrome: f32) {
                 let mode = if s.page_w() < 380.0 { "Focus" } else { match s.focus { .Off => "Focus", .Sentence => "Sentence", .Paragraph => "Paragraph" } }
                 text_button(mut v, "focus", mode, c, .Run { cmd: .Focus })
             }
-            if s.needle.is_empty() {
+            if s.needle.is_empty() && s.laid.sought.is_empty() {
                 text_button(mut v, "count", count_label(s), c, .NextCount)
             } else {
                 text_button(mut v, "matches", match_label(s, s.laid.marks), c, .Run { cmd: .FindNext })
             }
         }
+        // The mode stays when the rest fades, because it changes what the keys do.
+        if s.vim_on { v.text("mode", s.mode_label(), v.style(ui.Style { color: .Some(c.label), font: ui.Font.sized(12.0, ui.FACE_REGULAR), pad: ui.Insets { left: 0.0, top: 0.0, right: 14.0, bottom: 0.0 } })) }
     }
 }
 

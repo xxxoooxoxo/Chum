@@ -28,6 +28,8 @@ pub struct Settings {
     pub theme: u64 = 0
     /// Whether the list of notes shows beside the open one.
     pub sidebar: bool = false
+    /// Whether Vim's keys work in notes.
+    pub vim: bool = false
     /// The file names of pinned notes, in order.
     pub pins: Vec<str> = []
 }

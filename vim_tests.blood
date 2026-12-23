@@ -1,0 +1,195 @@
+/// Checks Vim against what the real one does. `tests/vim_cases.txt` holds cases that Neovim ran,
+/// and `tests/vim.py` makes them. Set `CHUM_VIM_CASES` to check another file of them.
+namespace chum.vim
+
+/// Undoes the escapes in a case file.
+priv fn unescape(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '\\' || i + 1 >= s.len() {
+            let n = std.text.decode_char(s, i).len
+            out.push(s[i..i + n])
+            i += n
+            continue
+        }
+        let c = s.byte(i + 1)
+        i += 2
+        if c == 'n' { out.push("\n") } else if c == 't' { out.push("\t") } else if c == 'x' {
+            out.push(std.text.from_utf8_lossy(std.text.from_hex(s[i..i + 2]) ?? []))
+            i += 2
+        } else { out.push("\\") }
+    }
+    out
+}
+
+/// Makes control characters and line breaks visible.
+priv fn escape(s: str) -> str {
+    let out: str = ""
+    for k in keys_of(s) {
+        if k == '\n' { out.push("⏎") } else if k == ESC { out.push("<Esc>") } else if k == ENTER { out.push("<CR>") }
+        else if k < 32 && k != 9 { out.push("^"); std.text.push_scalar(mut out, k + 64) } else { std.text.push_scalar(mut out, k) }
+    }
+    out
+}
+
+/// Stands in for the window: types plainly and has no wrapped rows.
+priv fn answer(mut v: Vim, mut b: chum.edit.Buffer, ask: Ask) {
+    match ask {
+        .Type { ch } => b.type_text(std.text.from_scalar(ch))
+        .Return => {
+            let lo = line_lo(b.text, b.at)
+            let lead = b.text[lo..std.num.min(indent_end(b.text, lo), b.at)].clone()
+            let hi = b.at
+            while blank_at(b.text, hi) { hi += 1 }
+            // A line with only its indent loses it.
+            let from = if b.at == lo + lead.len() && eol(b.text, b.at) { lo } else { b.at }
+            b.swap(chum.edit.Span { lo: from, hi }, "\n$lead", from + 1 + lead.len())
+            v.bare = !lead.is_empty()
+        }
+        .Rub => { if b.at > 0 { let lo = chum.grid.prev(b.text, b.at); b.swap(chum.edit.Span { lo, hi: b.at }, "", lo) } }
+        .Rows { n, up: back } => {
+            let to = (if back { up(b.text, v.cur, n) } else { down(b.text, v.cur, n) }) ?? v.cur
+            v.arrive(mut b, at_column(b.text, to, column(b.text, v.cur, false), false))
+        }
+        .Copy { text } => v.regs.insert('*', Reg { text: text.clone() })
+        .Paste => v.heard(mut b, "clip")
+        _ => ()
+    }
+}
+
+/// Types keys at Vim.
+priv fn feed(mut v: Vim, mut b: chum.edit.Buffer, keys: str) {
+    for k in keys_of(keys) {
+        v.key(k)
+        loop {
+            let ask = v.step(mut b)
+            if ask is .None { break }
+            answer(mut v, mut b, ask)
+        }
+    }
+}
+
+priv fn open(text: str, at: u64) -> (Vim, chum.edit.Buffer) {
+    // The oracle starts every case from this same small history.
+    let v = Vim {}
+    let b = chum.edit.Buffer.new("aQb Q")
+    v.opened(mut b, "test", "", false)
+    feed(mut v, mut b, ":s/Q/Q/\r0fQrQ/Q\r0yl")
+    b = chum.edit.Buffer.new(text.clone())
+    let was: str = ""
+    v.page = Page {}
+    v.jumps = []
+    v.jump_at = 0
+    v.kept = []
+    v.area = .None
+    v.opened(mut b, "test", was, false)
+    v.moved(mut b, at)
+    (move v, move b)
+}
+
+/// Runs one case and says what's different, if anything.
+priv fn differs(row: str) -> Option<str> {
+    let f = row.split("\t")
+    if f.len() < 9 { return .Some("not a case: $row") }
+    let text = unescape(f[0])
+    let at = std.num.parse_u64(f[1]) ?? 0
+    let keys = unescape(f[2])
+    let (v, b) = open(text, at)
+    feed(mut v, mut b, keys)
+    // Running out of keys gives up on a half-typed command, and leaves Insert mode.
+    if !v.typed.is_empty() || !(v.mode is .Normal || v.selecting()) { feed(mut v, mut b, "\u{1b}") }
+    if v.mode is .Insert | .Replace { feed(mut v, mut b, "\u{1b}") }
+    let mode = match v.mode { .Visual => "v", .Lines => "V", _ => "n" }
+    let reg = v.reg(0) ?? Reg {}
+    let want_text = unescape(f[3])
+    let want_reg = unescape(f[7])
+    let out: str = ""
+    if b.text != want_text { out.push("\n    text  ${escape(b.text)}\n    want  ${escape(want_text)}") }
+    if "${v.cur}" != f[4] { out.push("\n    cursor ${v.cur}, want ${f[4]}") }
+    if mode != f[5] { out.push("\n    mode $mode, want ${f[5]}") }
+    if v.selecting() && mode == f[5] && "${v.from}" != f[6] { out.push("\n    from ${v.from}, want ${f[6]}") }
+    if reg.text != want_reg || reg.lines != (f[8] == "V") { out.push("\n    register ${escape(reg.text)}, want ${escape(want_reg)} ${f[8]}") }
+    if out.is_empty() { return .None }
+    .Some("${escape(text)}  at $at  ${escape(keys)}$out")
+}
+
+test "Vim does what Neovim did" {
+    provide { std.sys.Host } {
+        let path = std.sys.Env.var("CHUM_VIM_CASES") ?? "tests/vim_cases.txt"
+        let rows = std.sys.Fs.read_text(path)?.lines()
+        let bad: u64 = 0
+        let show = std.num.parse_u64(std.sys.Env.var("CHUM_VIM_SHOW") ?? "12") ?? 12
+        // Also prints the case itself, for a script to pick up.
+        let raw = std.sys.Env.var("CHUM_VIM_RAW") is .Some(_)
+        for row in rows {
+            if row.is_empty() { continue }
+            if differs(row) is .Some(why) {
+                bad += 1
+                let f = row.split("\t")
+                if raw { std.sys.Stdio.eprintln("RAW ${f[0]}\t${f[1]}\t${f[2]}") }
+                if bad <= show { std.sys.Stdio.eprintln("DIFF $why") }
+            }
+        }
+        std.sys.Stdio.eprintln("vim: ${rows.len()} cases, $bad different")
+        assert bad == 0 && rows.len() > 0
+    }
+}
+
+test "a macro that never ends is stopped, and so is one that keeps doubling the note" {
+    let (v, b) = open("ab\ncd", 0)
+    feed(mut v, mut b, "qqq")
+    feed(mut v, mut b, "qqx@qq")
+    b.swap(chum.edit.Span { lo: 0, hi: b.text.len() }, "one two", 0)
+    feed(mut v, mut b, "qqq")
+    feed(mut v, mut b, "qqGo<\u{1b}@qq@q")
+    assert b.text.len() < 2 * HEAP && b.text.starts_with("one two")
+    // Undo takes the whole runaway back.
+    let grown = b.text.len()
+    feed(mut v, mut b, "u")
+    assert b.text.len() < grown
+    let (w, c) = open("one two", 0)
+    feed(mut w, mut c, "qqq")
+    feed(mut w, mut c, "qqggVGyGp@qq@q")
+    assert c.text.len() < 3 * HEAP && !(w.mode is .Insert)
+    // A huge count stops too.
+    let (x, d) = open("some words", 0)
+    feed(mut x, mut d, "yy99999999p")
+    assert d.text.len() < 3 * HEAP
+    feed(mut x, mut d, "9999999ihello \u{1b}")
+    assert d.text.len() < 3 * HEAP
+}
+
+/// Keys to press at random: every letter and mark, the control keys, and a few longer runs.
+priv fn some_keys(mut r: std.rand.Rng) -> str {
+    let runs = ["gg", "ge", "g_", "g;", "g,", "gv", "gJ", "gU", "g~", "diw", "cas", "dap", "yi(", "ca\"", "v2iw", "Vap", "ggVG", "qa", "q", "@a", "@@", "/a\r", "?.\r", "/\\v(a|b)+\r", "/[\r", ":%s/a*/b&/g\r", ":g/./d\r", ":2,1m0\r", ":'<,'>d\r", ":norm x\r", "ma", "`a", "\"ap", "\"Ayy", "\"_dd", "100j", "99999x", "3.", "\u{12}", "\u{0f}", "\t", "R日本\u{8}\u{8}\u{1b}", "i👩‍👧é\u{1b}", "o- \u{1b}"]
+    let out: str = ""
+    for _ in 0..r.below(12) + 1 {
+        let k = r.below(10)
+        if k < 4 { out.push(runs[r.below(runs.len())]) }
+        else if k < 9 { std.text.push_scalar(mut out, (r.below(95) + 32).to_u32()) }
+        else { std.text.push_scalar(mut out, (r.below(31) + 1).to_u32()) }
+    }
+    out
+}
+
+test "no keys can break Vim, and u always gets back to the start" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let bits = ["", "a", "one two", "- [ ] do it", "  in", "\t\tx", "日本 café", "👩‍👧 é́", "(a [b] \"c d\" {e})", "```", "# Title", "a. b! c?  d", "   ", "'"]
+    for _ in 0..400 {
+        let text: str = ""
+        for i in 0..r.below(7) { if i > 0 { text.push("\n") }; text.push(bits[r.below(bits.len())]) }
+        let (v, b) = open(text, 0)
+        for _ in 0..4 {
+            feed(mut v, mut b, some_keys(mut r))
+            // Wherever it ends up, the cursor and the selection are on whole characters.
+            assert v.cur <= b.text.len() && b.text.is_char_boundary(v.cur)
+            assert b.at <= b.text.len() && b.text.is_char_boundary(b.at) && b.text.is_char_boundary(b.anchor)
+            assert !(v.mode is .Normal) || v.once || !eol(b.text, v.cur) || bol(b.text, v.cur)
+            for j in v.jumps { let at = place(b.text, j.spot); assert at <= b.text.len() && b.text.is_char_boundary(at) }
+        }
+        v.reset(mut b)
+        for _ in 0..3000 { if b.step_group(true) is .None { break } }
+        assert b.text == text
+    }
+}

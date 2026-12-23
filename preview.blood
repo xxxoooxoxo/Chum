@@ -194,7 +194,11 @@ fn State.catch_up(mut s: State) needs { ui.WindowHost } {
     if s.rendered() && s.drag is .None && s.compose.is_empty() && !s.buf.has_selection() {
         // What only shapes a line isn't on the page, so the caret can't be in it.
         let words = k.words_at(k.line_at(s.buf.at))
-        if s.buf.at < words { s.buf.place(words, false); s.typeset() }
+        if s.buf.at < words {
+            s.buf.place(words, false)
+            if s.vim_on { s.vim.nudged(s.buf) }
+            s.typeset()
+        }
     }
     let to = s.follow
     s.follow = .None
@@ -202,7 +206,7 @@ fn State.catch_up(mut s: State) needs { ui.WindowHost } {
         .None => ()
         .Caret { ease } => {
             if s.mode is .Write { return }
-            let at = s.spot(s.buf.at)
+            let at = s.spot(s.eye())
             if s.rendered() {
                 let room = std.f32.round(s.size * 1.65)
                 let y = at.y + s.read
@@ -213,7 +217,7 @@ fn State.catch_up(mut s: State) needs { ui.WindowHost } {
                 else if at.y + at.h > s.view_h() - FOOT - room { next = std.f32.min(y - BAR, y + at.h + room + FOOT - s.view_h()) }
                 s.read_to(next)
                 if s.read != was { s.glide = ease }
-                at = s.spot(s.buf.at)
+                at = s.spot(s.eye())
             }
             if s.mode is .Split { s.align(s.inside, at.y) }
         }
@@ -299,17 +303,23 @@ fn State.leaf_spot(s: State, at: u64) -> ui.Rect {
 /// Opens the link at a point, or puts the caret there if there isn't one.
 fn State.follow_link(mut s: State, x: f32, y: f32) needs { ui.WindowHost, chum.Mac } {
     let at = s.leaf_offset(x, y)
-    let p = s.leaf.sheet.lines[s.leaf.sheet.line_at(at)].plan
-    if !(p.kind is .Code | .Fence | .File) {
-        for m in chum.md.marks(s.buf.text, p.start + p.lead, p.end) {
-            if !(m.style is .Link | .Image) || at < m.lo || at > m.hi { continue }
-            let words = s.buf.text[m.to + 2..m.hi - 1].trim().split(" ")
-            if chum.Mac.open_link(words[0]) == 0 { s.tell("Can’t open that link") }
-            return
-        }
-    }
+    if s.open_link_at(at) { return }
     s.inside = true
     s.buf.place(at, false)
+}
+
+/// Opens the link around byte `at`, and says whether there was one.
+fn State.open_link_at(mut s: State, at: u64) -> bool needs { ui.WindowHost, chum.Mac } {
+    let q = s.laid.page
+    let p = q.paras[q.rows[q.row_at(at)].para]
+    if p.block is .Code | .Attachment { return false }
+    for m in chum.md.marks(s.buf.text, p.start + p.mark, p.end) {
+        if !(m.style is .Link | .Image) || at < m.lo || at > m.hi { continue }
+        let words = s.buf.text[m.to + 2..m.hi - 1].trim().split(" ")
+        if chum.Mac.open_link(words[0]) == 0 { s.tell("Can’t open that link") }
+        return true
+    }
+    false
 }
 
 // Editing on the page

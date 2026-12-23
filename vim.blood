@@ -1,0 +1,1856 @@
+/// Vim's modes, commands and jumps, working on a `chum.edit.Buffer`.
+///
+/// Keys come in one at a time, as the characters Vim knows them by: Escape is 27, Return is 13 and
+/// Control-D is 4. `Vim.step` does what they add up to. It hands back an `Ask` for anything only the
+/// window can do, such as scrolling, and carries on when called again.
+namespace chum.vim
+
+pub const ESC: u32 = 27
+pub const ENTER: u32 = 13
+pub const RUB: u32 = 127
+/// The most jumps and changes to remember.
+priv const JUMPS: u64 = 100
+/// How much work one key may set off before it's stopped, in bytes of text looked through. This is
+/// about a second, so a macro that calls itself can't hang the app.
+priv const FUEL: u64 = 600_000_000
+/// The most keys to play back at once.
+priv const PLAY: u64 = 500_000
+/// How big one key may make a note, unless it was already half that. A macro can double the text
+/// each time round, which would use up the Mac's memory long before its work ran out.
+priv const HEAP: u64 = 2_000_000
+/// How far `>` moves a line.
+priv const SHIFT: u64 = 2
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Normal, Insert, Replace, Visual, Lines }
+
+/// A place that stays put while the text around it changes: a line, and a byte in it.
+@derive(Copy, Eq, Show)
+pub struct Spot {
+    pub line: u64
+    pub col: u64
+}
+
+/// A place in any note.
+priv struct Jump {
+    note: str
+    spot: Spot
+}
+
+/// Text that was cut or copied, and whether it's whole lines.
+priv struct Reg {
+    text: str = ""
+    lines: bool = false
+}
+
+/// Something only the window can do.
+@derive(Eq, Show)
+pub enum Ask {
+    None
+    /// Insert mode's typing, which goes through the page like any other.
+    Type { ch: u32 }
+    Return
+    Rub
+    /// The place `n` visible rows down or up. Answer with `arrive`.
+    Rows { n: u64, up: bool }
+    /// `g0`, `g^`, `gm` or `g$` on the visible row. Answer with `arrive`.
+    Edge { key: u32 }
+    /// The line that `H`, `M` or `L` means. Answer with `arrive`.
+    Sight { key: u32, n: u64 }
+    /// Scroll as Control-E, Y, D, U, F or B does. Without a count, `n` is 0.
+    Scroll { key: u32, n: u64 }
+    /// Put the cursor's line at the top (`t`), middle (`z`) or bottom (`b`).
+    Put { key: u32 }
+    /// Open another note. Answer with `landed`.
+    Visit { note: str }
+    /// Open the link under the cursor.
+    Follow
+    Browse
+    Save
+    Hide
+    Typo { back: bool }
+    Fixes
+    Learn
+    Copy { text: str }
+    /// What's on the Mac's clipboard. Answer with `heard`.
+    Paste
+    Tell { text: str }
+}
+
+/// A command, taken apart. `rest` is its keys without the register and counts.
+priv struct Cmd {
+    reg: u32 = 0
+    count: u64 = 0
+    op: u32 = 0
+    /// `v` or `V` between an operator and its motion.
+    force: u32 = 0
+    /// `g`, `z`, `Z`, `[` or `]`, when the command starts with one.
+    pre: u32 = 0
+    key: u32 = 0
+    arg: u32 = 0
+    /// What was typed after `/`, `?` or `:`.
+    line: str = ""
+    rest: Vec<u32> = []
+}
+
+@derive(Copy)
+priv enum Parse { More, Bad, Done }
+
+/// The size of a selection, for `.` to use again.
+@derive(Copy)
+priv struct Shape {
+    lines: bool
+    /// How many lines it covers, and how wide its last line is.
+    tall: u64
+    wide: u64
+}
+
+/// The last change, for `.`.
+priv struct Dot {
+    reg: u32 = 0
+    count: u64 = 0
+    rest: Vec<u32> = []
+    typed: Vec<u32> = []
+    shape: Option<Shape> = .None
+}
+
+/// The last search: what for, which way, and where from the match to land.
+priv struct Search {
+    text: str = ""
+    back: bool = false
+    /// Whether a capital makes case matter. `*` never lets it.
+    smart: bool = true
+    line: bool = false
+    end: bool = false
+    off: i64 = 0
+}
+
+/// A character that `f`, `F`, `t` or `T` looked for.
+@derive(Copy)
+priv struct Find {
+    c: u32
+    back: bool
+    till: bool
+}
+
+/// The bytes an operator works on, once Vim's rules about ends have been applied.
+@derive(Copy)
+priv struct Area {
+    lo: u64
+    hi: u64
+    lines: bool
+    /// Whether it covers more than one line.
+    tall: bool
+    /// Where the cursor starts from.
+    at: u64
+    /// Whether the end was pulled back to the line before.
+    pulled: bool = false
+    /// Whether there's nothing in it at all. An empty line isn't nothing if the motion takes its end.
+    empty: bool = false
+    /// Whether it stops just before its end, rather than taking in the character there.
+    short: bool = false
+}
+
+/// What a buffer looked like.
+@derive(Copy, Eq)
+priv struct Look {
+    rev: u64
+    anchor: u64
+    at: u64
+}
+
+/// A note's own places, kept while other notes are open.
+priv struct Page {
+    marks: Map<u32, Spot> = Map.new()
+    changes: Vec<Spot> = []
+    change_at: u64 = 0
+    at: Spot = Spot { line: 0, col: 0 }
+}
+
+pub struct Vim {
+    pub mode: Mode = .Normal
+    /// Whether `j` and `k` go by visible rows when they have no count.
+    pub rows: bool = false
+    /// Whether `o` carries on a list, as Return does.
+    pub lists: bool = false
+    /// The cursor, and in Visual mode, where the selection began.
+    pub cur: u64 = 0
+    priv from: u64 = 0
+    /// The column that up and down keep to, or none to go by where the cursor is.
+    want: Option<u64> = .None
+    /// The column it was keeping to when this command began.
+    priv aimed: u64 = 0
+    /// The keys of a command so far, and keys still to be done, last first.
+    typed: Vec<u32> = []
+    priv queue: Vec<u32> = []
+    priv due: Ask = Ask.None
+    /// The command waiting for an answer.
+    priv held: Option<Cmd> = .None
+    /// The buffer's revision when this change began.
+    priv rev: u64 = 0
+    /// What the buffer looked like when we last left it.
+    priv seen: Look = Look { rev: 0, anchor: 0, at: 0 }
+    priv asked: bool = false
+    regs: Map<u32, Reg> = Map.new()
+    /// The register that `p` uses without being told.
+    last_reg: u32 = '0'
+    priv find: Option<Find> = .None
+    search: Search = Search {}
+    /// Whether the last search went past the end of the note and round to the start.
+    round: bool = false
+    /// Whether matches are highlighted.
+    pub lit: bool = false
+    /// The open note.
+    note: str = ""
+    /// The one before it.
+    other: str = ""
+    page: Page = Page {}
+    pages: Map<str, Page> = Map.new()
+    /// `A` to `Z`, which work from any note.
+    marks: Map<u32, Jump> = Map.new()
+    jumps: Vec<Jump> = []
+    jump_at: u64 = 0
+    /// Where the last jump was from before this command made one, if it did.
+    priv last_from: Option<Option<Spot>> = .None
+    /// Marks as they were before recent changes, for undo to put back.
+    priv kept: Vec<(u64, Map<u32, Spot>)> = []
+    /// Where `.` began from, which is where the cursor goes back to.
+    priv again_at: Option<u64> = .None
+    /// The last selection, for `gv`.
+    priv area: Option<(Mode, Spot, Spot)> = .None
+    dot: Dot = Dot {}
+    /// What's been typed since Insert mode began, and how many more times to type it.
+    priv ins: Vec<u32> = []
+    priv again: u64 = 0
+    /// What was typed the time before, for Control-A.
+    priv last_typed: Vec<u32> = []
+    priv opened: bool = false
+    /// Where typing began. Deleting a word or a line of it stops there first.
+    priv began: u64 = 0
+    /// Whether the keys being typed are repeats, so `.` already knows them.
+    priv echo: bool = false
+    /// Whether the line only holds the indent it was opened with.
+    priv bare: bool = false
+    /// What Replace mode has written over.
+    priv over: Vec<str> = []
+    /// One command from Insert mode, after Control-O.
+    priv once: bool = false
+    /// Whether the note is empty because its last line was deleted.
+    priv hollow: bool = false
+    /// The register being recorded, or 0, and its keys.
+    pub recording: u32 = 0
+    priv tape: Vec<u32> = []
+    priv last_macro: u32 = 0
+    priv fuel: u64 = 0
+    /// How big the note may get before this key is stopped, or 0 until that's known.
+    priv room: u64 = 0
+    /// Whether this key has already changed something. Everything one key sets off undoes together.
+    priv joined: bool = false
+    last_ex: str = ""
+    priv last_sub: Option<Sub> = .None
+    /// What `:normal` still has to do.
+    priv norm: Option<Norm> = .None
+}
+
+pub fn Vim.new() -> Vim { Vim {} }
+
+// Keys in, and answers
+
+/// Takes a key.
+pub fn Vim.key(mut v: Vim, k: u32) {
+    if v.recording != 0 { v.tape.push(k) }
+    add_last(mut v.queue, k)
+    v.fuel = FUEL
+    v.room = 0
+    v.joined = false
+}
+
+/// Puts a key after any still waiting.
+priv fn add_last(mut q: Vec<u32>, k: u32) {
+    q.reverse()
+    q.push(k)
+    q.reverse()
+}
+
+/// Does what's been typed, until there's something to ask or nothing left.
+pub fn Vim.step(mut v: Vim, mut b: chum.edit.Buffer) -> Ask {
+    v.adopt(mut b)
+    if !(v.due is .None) { v.asked = true; return std.mem.replace(mut v.due, .None) }
+    while v.held is .None {
+        if v.queue.is_empty() && !v.next_line(b) { break }
+        let .Some(k) = (try v.queue.pop()).ok() else { break }
+        if v.room == 0 { v.room = std.num.max(HEAP, b.text.len() * 2) }
+        let cost = b.text.len() + 500
+        if v.fuel < cost || b.text.len() > v.room {
+            v.norm = .None
+            v.reset(mut b)
+            v.publish(mut b)
+            return .Tell { text: "Stopped, because that would never end" }
+        }
+        v.fuel -= cost
+        let rev = b.rev
+        let ask = v.take(mut b, k)
+        // Undo keeps what a change took out and put in, so big changes cost more.
+        if b.rev != rev { v.spend((b.last.cut + b.last.add) * 8) }
+        v.follow(mut b)
+        // The next command starts from a character, even in the middle of a macro.
+        if v.mode is .Normal && !v.once && v.held is .None { v.cur = on_char(b.text, v.cur) }
+        if !(ask is .None) { v.publish(mut b); v.asked = true; return ask }
+    }
+    v.publish(mut b)
+    .None
+}
+
+/// Starts `:normal` on its next line, and says whether there was one.
+fn Vim.next_line(mut v: Vim, b: chum.edit.Buffer) -> bool {
+    let job = v.norm.clone()
+    let .Some(j) = job else { return false }
+    if j.line > j.last || (j.ranged && j.line > last_line(b.text)) { v.norm = .None; return false }
+    if j.ranged { v.cur = line_start(b.text, j.line); v.want = .None }
+    let keys = j.keys.clone()
+    // Whatever's unfinished at the end of the line is given up.
+    keys.push(ESC)
+    v.norm = .Some(Norm { line: if j.ranged { j.line + 1 } else { j.last + 1 }, last: j.last, ranged: j.ranged, keys: j.keys.clone() })
+    v.feed(keys)
+    true
+}
+
+/// Whether Vim has a use for plain typing right now, rather than the page.
+pub fn Vim.commands(v: Vim) -> bool { !(v.mode is .Insert) }
+
+pub fn Vim.selecting(v: Vim) -> bool { v.mode is .Visual | .Lines }
+
+/// The answer to `Rows`, `Edge` and `Sight`.
+pub fn Vim.arrive(mut v: Vim, mut b: chum.edit.Buffer, at: u64) {
+    let .Some(c) = std.mem.replace(mut v.held, .None) else { return }
+    let g = Goal { from: v.cur, at }
+    if c.key == 'H' || c.key == 'M' || c.key == 'L' {
+        let want = v.column_now(b.text)
+        g = Goal { from: v.cur, at: at_column(b.text, at, want, v.selecting()), lines: true, jump: true, want: .Some(want) }
+    } else if c.pre == 'g' && c.key == '$' { g.incl = true; g.want = .Some(FAR) }
+    v.due = v.finish(mut b, c, g)
+    v.publish(mut b)
+}
+
+/// The answer to `Paste`.
+pub fn Vim.heard(mut v: Vim, mut b: chum.edit.Buffer, text: str) {
+    let lines = text.ends_with("\n")
+    let words = if lines { text[..text.len() - 1].clone() } else { text.clone() }
+    v.regs.insert('+', Reg { text: words, lines })
+    let .Some(c) = std.mem.replace(mut v.held, .None) else { return }
+    if v.mode is .Insert { v.type_reg('+') } else { v.due = v.put(mut b, c) }
+    v.publish(mut b)
+}
+
+/// The answer to `Visit`, once the note is open and `opened` has been called.
+pub fn Vim.landed(mut v: Vim, mut b: chum.edit.Buffer) {
+    v.adopt(mut b)
+    let .Some(c) = std.mem.replace(mut v.held, .None) else { return }
+    let spot: Option<Spot> = if c.key == '`' || c.key == '\'' { if v.marks.lookup(c.arg) is .Some(j) { .Some(j.spot) } else { .None } }
+        else if v.jump_at < v.jumps.len() { .Some(v.jumps[v.jump_at].spot) } else { .None }
+    if spot is .Some(s) {
+        v.cur = place(b.text, s)
+        if c.key == '\'' { v.cur = first_word(b.text, v.cur) }
+        v.want = .None
+    }
+    v.publish(mut b)
+}
+
+/// The window moved the cursor for a command, such as a scroll.
+pub fn Vim.moved(mut v: Vim, mut b: chum.edit.Buffer, at: u64) {
+    v.cur = at
+    if v.mode is .Normal { v.cur = on_char(b.text, at) }
+    v.publish(mut b)
+}
+
+/// The page pushed the cursor out of something it doesn't show. The column stays wanted.
+pub fn Vim.nudged(mut v: Vim, b: chum.edit.Buffer) {
+    if !b.has_selection() { v.cur = b.at }
+    v.seen = look_of(b)
+}
+
+/// The keys typed so far, to show in the footer: a search or command, or the start of a command.
+pub fn Vim.pending(v: Vim) -> str {
+    let out: str = ""
+    for k in v.typed { if k >= 32 && k != RUB { std.text.push_scalar(mut out, k) } else { out.push("^"); std.text.push_scalar(mut out, (k + 64) % 128) } }
+    out
+}
+
+/// Whether a search or command line is being typed.
+pub fn Vim.prompting(v: Vim) -> bool { v.prompt_at() is .Some(_) }
+
+/// Where in `typed` the search or command line starts.
+fn Vim.prompt_at(v: Vim) -> Option<u64> {
+    let c = Cmd {}
+    let i: u64 = 0
+    if !(parse(v.typed, v.selecting(), v.recording != 0, mut c, mut i) is .More) { return .None }
+    if i < v.typed.len() && (v.typed[i] == '/' || v.typed[i] == '?' || v.typed[i] == ':') && c.pre == 0 { .Some(i) } else { .None }
+}
+
+/// Leaves any mode, for when something else takes over the note.
+pub fn Vim.reset(mut v: Vim, mut b: chum.edit.Buffer) {
+    v.mode = .Normal
+    v.typed.clear()
+    v.queue.clear()
+    v.held = .None
+    v.due = .None
+    v.once = false
+    b.release()
+}
+
+/// Goes into Insert mode at the cursor.
+pub fn Vim.start_insert(mut v: Vim, mut b: chum.edit.Buffer) {
+    v.adopt(mut b)
+    v.cur = b.at
+    v.begin(mut b)
+    v.enter(.Insert, 1, false)
+    v.dot = Dot { rest: ['i'] }
+    v.publish(mut b)
+}
+
+/// Another note is open. `jump` remembers the place in the last one.
+pub fn Vim.opened(mut v: Vim, mut b: chum.edit.Buffer, note: str, left: str, jump: bool) {
+    let here = Spot { line: 0, col: 0 }
+    if !v.note.is_empty() && v.note != note {
+        here = spot(left, std.num.min(v.cur, left.len()))
+        if jump { v.remember(here) }
+        v.page.at = here
+        let page = std.mem.replace(mut v.page, Page {})
+        v.pages.insert(v.note.clone(), move page)
+        v.other = v.note.clone()
+        v.page = v.pages.lookup(note) ?? Page {}
+        v.kept = []
+        v.area = .None
+    }
+    let back = if v.note == note { spot(left, std.num.min(v.cur, left.len())) } else { v.page.at }
+    v.note = note.clone()
+    v.mode = .Normal
+    v.typed.clear()
+    v.once = false
+    b.watched = true
+    v.cur = place(b.text, back)
+    v.want = .None
+    v.publish(mut b)
+}
+
+/// Picks up a click, or a change made without Vim.
+pub fn Vim.adopt(mut v: Vim, mut b: chum.edit.Buffer) {
+    v.follow(mut b)
+    let now = look_of(b)
+    if v.seen == now { return }
+    let same = v.seen.anchor == b.anchor && v.seen.at == b.at
+    if v.mode is .Insert {
+        // Moving away ends what `.` would type again, and starts a new undo step.
+        if !v.asked { v.ins.clear(); v.again = 0; v.bare = false; b.hold(false) }
+        v.cur = b.at
+    } else if b.has_selection() {
+        if !same {
+            v.mode = .Visual
+            let s = b.selection()
+            if b.at == s.hi { v.from = s.lo; v.cur = last_in(b.text, s.lo, s.hi) } else { v.from = last_in(b.text, s.lo, s.hi); v.cur = s.lo }
+            v.want = .None
+        }
+    } else {
+        if v.selecting() { v.mode = .Normal }
+        v.cur = b.at
+        if !same { v.want = .None }
+    }
+    v.cur = std.num.min(v.cur, b.text.len())
+    v.from = std.num.min(v.from, b.text.len())
+    v.seen = now
+    v.asked = false
+}
+
+priv fn look_of(b: chum.edit.Buffer) -> Look { Look { rev: b.rev, anchor: b.anchor, at: b.at } }
+
+/// The last character in `lo..hi`.
+priv fn last_in(t: str, lo: u64, hi: u64) -> u64 { std.num.max(lo, prev(t, hi)) }
+
+/// Shows the cursor and selection in the buffer.
+fn Vim.publish(mut v: Vim, mut b: chum.edit.Buffer) {
+    let n = b.text.len()
+    v.cur = std.num.min(v.cur, n)
+    if v.mode is .Normal && !v.once { v.cur = on_char(b.text, v.cur) }
+    if v.selecting() {
+        let lo = std.num.min(v.from, v.cur)
+        let hi = std.num.max(v.from, v.cur)
+        if v.mode is .Lines { lo = line_lo(b.text, lo); hi = std.num.min(line_hi(b.text, hi) + 1, n) } else if hi < n { hi = next(b.text, hi) }
+        if v.cur >= v.from { b.select(chum.edit.Span { lo, hi }) } else { b.select(chum.edit.Span { lo: hi, hi: lo }) }
+    } else if b.at != v.cur || b.anchor != v.cur { b.place(v.cur, false) }
+    v.seen = look_of(b)
+}
+
+// Places
+
+pub fn spot(t: str, at: u64) -> Spot {
+    let p = std.num.min(at, t.len())
+    Spot { line: line_no(t, p), col: p - line_lo(t, p) }
+}
+
+/// The byte a spot is at now, as near as it gets.
+pub fn place(t: str, s: Spot) -> u64 { on_char(t, reach(t, s)) }
+
+/// Like `place`, but it can be a line's end.
+priv fn reach(t: str, s: Spot) -> u64 {
+    let lo = line_start(t, s.line)
+    t.floor_char_boundary(std.num.min(lo + s.col, line_hi(t, lo)))
+}
+
+/// Where a line went after lines came or went above it, or none if it's gone.
+priv fn carried(s: Spot, c: chum.edit.Shift) -> Option<Spot> {
+    let first = if c.whole { c.line } else { c.line + 1 }
+    if s.line < first { return .Some(s) }
+    if s.line < first + c.cut { return if c.cut > c.add || c.whole { .None } else { .Some(s) } }
+    .Some(Spot { line: s.line - c.cut + c.add, col: s.col })
+}
+
+/// Moves marks and jumps along with lines that came or went.
+fn Vim.follow(mut v: Vim, mut b: chum.edit.Buffer) {
+    if b.shifts.is_empty() { return }
+    for c in b.shifts {
+        let kept: Map<u32, Spot> = Map.new()
+        let up = Spot { line: c.line, col: 0 }
+        for k in v.page.marks.keys() {
+            let s = v.page.marks.lookup(k) ?? up
+            // The place it jumped from moves up when its line goes. Others go with their line.
+            if carried(s, c) is .Some(to) { kept.insert(k, to) } else if k == '\'' || k == '<' || k == '>' { kept.insert(k, Spot { line: up.line, col: s.col }) }
+        }
+        v.page.marks = move kept
+        for i in 0..v.page.changes.len() { v.page.changes[i] = carried(v.page.changes[i], c) ?? Spot { line: up.line, col: v.page.changes[i].col } }
+        for i in 0..v.jumps.len() {
+            if v.jumps[i].note == v.note { let s = v.jumps[i].spot; v.jumps[i].spot = carried(s, c) ?? Spot { line: up.line, col: s.col } }
+        }
+        for k in v.marks.keys() {
+            let .Some(j) = v.marks.lookup(k) else { continue }
+            if j.note == v.note { if carried(j.spot, c) is .Some(s) { v.marks.insert(k, Jump { note: v.note.clone(), spot: s }) } else { let _ = v.marks.remove(k) } }
+        }
+        if v.area is .Some(a) { v.area = .Some((a.0, carried(a.1, c) ?? up, carried(a.2, c) ?? up)) }
+    }
+    b.shifts.clear()
+}
+
+// Jumps
+
+/// Adds the cursor's place to the ones Control-O goes back to.
+fn Vim.remember(mut v: Vim, s: Spot) {
+    if v.last_from is .None { v.last_from = .Some(v.page.marks.lookup('\'')) }
+    v.page.marks.insert('\'', s)
+    if v.jumps.len() >= JUMPS { let _ = try v.jumps.remove(0) }
+    v.jumps.push(Jump { note: v.note.clone(), spot: s })
+    v.jump_at = v.jumps.len()
+}
+
+/// Remembers this place before jumping away from it.
+pub fn Vim.jump_from_here(mut v: Vim, t: str) { v.remember(spot(t, std.num.min(v.cur, t.len()))) }
+
+/// Keeps only the newest jump to each line.
+fn Vim.tidy_jumps(mut v: Vim, line: u64) {
+    let out: Vec<Jump> = []
+    let at = v.jump_at
+    let end = v.jump_at == v.jumps.len()
+    for i in 0..v.jumps.len() {
+        if v.jump_at == i { at = out.len() }
+        let again = false
+        for j in i + 1..v.jumps.len() { if v.jumps[j].note == v.jumps[i].note && v.jumps[j].spot.line == v.jumps[i].spot.line { again = true; break } }
+        if !again { out.push(v.jumps[i].clone()) }
+    }
+    if end { at = out.len() }
+    // The newest one is no use if we're still there.
+    if end && !out.is_empty() && out[out.len() - 1].note == v.note && out[out.len() - 1].spot.line == line { let _ = try out.pop(); at -= 1 }
+    v.jumps = move out
+    v.jump_at = at
+}
+
+/// Control-O and Control-I.
+fn Vim.travel(mut v: Vim, mut b: chum.edit.Buffer, c: Cmd, back: bool, n: u64) -> Ask {
+    v.tidy_jumps(line_no(b.text, v.cur))
+    let len = v.jumps.len()
+    if len == 0 || (back && v.jump_at < n) || (!back && v.jump_at + n >= len) { return v.fail() }
+    if v.jump_at == len {
+        v.jump_from_here(b.text)
+        v.jump_at = v.jumps.len() - 1
+        if v.jump_at < n { return v.fail() }
+    }
+    v.jump_at = if back { v.jump_at - n } else { v.jump_at + n }
+    let to = v.jumps[v.jump_at].clone()
+    if to.note != v.note { v.held = .Some(c.clone()); return .Visit { note: to.note.clone() } }
+    v.cur = place(b.text, to.spot)
+    v.want = .None
+    .None
+}
+
+/// `g;` and `g,`.
+fn Vim.revisit(mut v: Vim, t: str, back: bool, n: u64) -> Ask {
+    let len = v.page.changes.len()
+    if len == 0 { return v.fail() }
+    let at = v.page.change_at
+    if back { if at == 0 { return v.fail() }; at = at.saturating_sub(n) } else { if at + 1 == len { return v.fail() }; at = std.num.min(at + n, len - 1) }
+    v.page.change_at = at
+    if v.page.changes[at].line > last_line(t) { return v.fail() }
+    v.cur = place(t, v.page.changes[at])
+    v.want = .None
+    .None
+}
+
+/// Notes where a change was, for `g;` and `` `. ``.
+fn Vim.note_change(mut v: Vim, t: str, at: u64) { v.note_spot(spot(t, at)) }
+
+fn Vim.note_spot(mut v: Vim, s: Spot) {
+    v.page.marks.insert('.', s)
+    let n = v.page.changes.len()
+    let near = n > 0 && v.page.changes[n - 1].line == s.line && v.page.changes[n - 1].col + 79 >= s.col && s.col + 79 >= v.page.changes[n - 1].col
+    if near { v.page.changes[n - 1] = s } else {
+        if n >= JUMPS { let _ = try v.page.changes.remove(0) }
+        v.page.changes.push(s)
+    }
+    v.page.change_at = v.page.changes.len()
+}
+
+// Reading commands
+
+/// Reads a register name and count at `i`, and says whether there's more to come after them.
+priv fn prefix(keys: [u32], mut i: u64, mut c: Cmd, first: bool) -> bool {
+    let n: u64 = 0
+    while i < keys.len() {
+        let k = keys[i]
+        if k == '"' && first {
+            if i + 1 >= keys.len() { return false }
+            c.reg = keys[i + 1]
+            i += 2
+        } else if (k >= '1' && k <= '9') || (k == '0' && n > 0) {
+            n = std.num.min(n * 10 + (k - '0').to_u64(), 9_999_999)
+            i += 1
+        } else { break }
+    }
+    if n > 0 { c.count = if c.count > 0 { std.num.min(c.count * n, 9_999_999) } else { n } }
+    i < keys.len()
+}
+
+priv fn is_op(k: u32) -> bool { k == 'd' || k == 'c' || k == 'y' || k == '<' || k == '>' }
+
+priv fn is_case(k: u32) -> bool { k == '~' || k == 'u' || k == 'U' || k == '?' }
+
+/// Takes `keys` apart. `i` ends up on the first key it hasn't used.
+priv fn parse(keys: [u32], visual: bool, recording: bool, mut c: Cmd, mut i: u64) -> Parse {
+    if !prefix(keys, mut i, mut c, true) { return .More }
+    if visual { return read(keys, true, recording, mut c, mut i) }
+    let k = keys[i]
+    let wide = k == 'g' && i + 1 < keys.len() && is_case(keys[i + 1])
+    if !is_op(k) && !wide { return read(keys, false, recording, mut c, mut i) }
+    if wide { c.op = keys[i + 1]; c.rest.push('g'); c.rest.push(c.op); i += 2 } else { c.op = k; c.rest.push(k); i += 1 }
+    loop {
+        if !prefix(keys, mut i, mut c, false) { return .More }
+        if keys[i] == 'v' || keys[i] == 'V' { c.force = keys[i]; c.rest.push(keys[i]); i += 1; continue }
+        break
+    }
+    // The operator again means whole lines.
+    let twice = keys[i] == c.op && (!wide || c.op != '?')
+    if wide && keys[i] == 'g' {
+        if i + 1 >= keys.len() { return .More }
+        if keys[i + 1] == c.op { twice = true; i += 1 }
+    }
+    if wide && c.op == '?' && keys[i] == '?' { twice = true }
+    if twice { c.key = '_'; c.arg = 1; c.rest.push(keys[i]); i += 1; if wide && keys[i - 1] == c.op && c.rest[c.rest.len() - 1] != c.op { c.rest.push(c.op) }; return .Done }
+    read(keys, true, recording, mut c, mut i)
+}
+
+/// Reads a command or motion. `object` allows `iw` and the like.
+priv fn read(keys: [u32], object: bool, recording: bool, mut c: Cmd, mut i: u64) -> Parse {
+    let k = keys[i]
+    c.key = k
+    if k == '/' || k == '?' || k == ':' {
+        let j = i + 1
+        while j < keys.len() && keys[j] != ENTER { std.text.push_scalar(mut c.line, keys[j]); j += 1 }
+        if j >= keys.len() { return .More }
+        for x in i..j + 1 { c.rest.push(keys[x]) }
+        i = j + 1
+        return .Done
+    }
+    c.rest.push(k)
+    i += 1
+    // After an operator, these are mistakes, and the next key starts over.
+    let takes = k == 'f' || k == 'F' || k == 't' || k == 'T' || k == '`' || k == '\'' || (c.op == 0 && (k == 'r' || k == 'm' || k == '@'))
+        || (k == 'q' && !recording) || (object && (k == 'i' || k == 'a'))
+    let wide = k == 'g' || k == 'z' || k == 'Z' || k == '[' || k == ']'
+    if !takes && !wide { return .Done }
+    if i >= keys.len() { return .More }
+    let a = keys[i]
+    c.rest.push(a)
+    i += 1
+    if takes { c.arg = a; return .Done }
+    c.pre = k
+    c.key = a
+    if k == 'g' && (a == '`' || a == '\'') {
+        if i >= keys.len() { return .More }
+        c.arg = keys[i]
+        c.rest.push(c.arg)
+        i += 1
+    }
+    .Done
+}
+
+/// Gives up on a command. Anything a macro still had to do goes too.
+fn Vim.fail(mut v: Vim) -> Ask {
+    v.queue.clear()
+    v.held = .None
+    .None
+}
+
+/// Takes one key, typed or from a macro.
+fn Vim.take(mut v: Vim, mut b: chum.edit.Buffer, k: u32) -> Ask {
+    if v.mode is .Insert { return v.insert_key(mut b, k) }
+    if v.mode is .Replace { return v.replace_key(mut b, k) }
+    if v.prompt_at() is .Some(from) {
+        // A line being typed, which has its own editing keys.
+        if k == ESC || k == 3 { v.typed.clear(); return v.back_to_insert(mut b) }
+        if k == RUB || k == 8 { let _ = try v.typed.pop(); if v.typed.len() <= from { v.typed.clear() }; return .None }
+        if k == 21 { v.typed.truncate(from + 1); return .None }
+        if k == 23 {
+            while v.typed.len() > from + 1 && !is_keyword(v.typed[v.typed.len() - 1]) { let _ = try v.typed.pop() }
+            while v.typed.len() > from + 1 && is_keyword(v.typed[v.typed.len() - 1]) { let _ = try v.typed.pop() }
+            return .None
+        }
+        v.typed.push(if k == 10 { ENTER } else { k })
+    } else {
+        if k == ESC || k == 3 {
+            let digits = true
+            for d in v.typed { if d < '0' || d > '9' { digits = false } }
+            v.typed.clear()
+            if !digits { return .None }
+            if v.selecting() { v.leave_visual(b.text); v.mode = .Normal; v.want = .None; return v.back_to_insert(mut b) }
+            v.lit = false
+            return .None
+        }
+        if k == RUB && !v.typed.is_empty() && v.typed[v.typed.len() - 1] >= '0' && v.typed[v.typed.len() - 1] <= '9' { let _ = try v.typed.pop(); return .None }
+        v.typed.push(k)
+    }
+    let c = Cmd {}
+    let i: u64 = 0
+    match parse(v.typed, v.selecting(), v.recording != 0, mut c, mut i) {
+        .More => return .None
+        .Bad => { v.typed.clear(); return v.fail() }
+        .Done => ()
+    }
+    v.typed.clear()
+    let once = v.once
+    v.last_from = .None
+    let ask = v.run(mut b, c)
+    // A jump that went nowhere doesn't count for ``.
+    if v.last_from is .Some(old) && v.held is .None && v.page.marks.lookup('\'') == .Some(spot(b.text, v.cur)) {
+        if old is .Some(s) { v.page.marks.insert('\'', s) }
+    }
+    if once && v.once && v.mode is .Normal && v.held is .None { return if ask is .None { v.back_to_insert(mut b) } else { v.once = false; v.enter_again(mut b); ask } }
+    ask
+}
+
+/// After Control-O and one command, Insert mode carries on.
+fn Vim.back_to_insert(mut v: Vim, mut b: chum.edit.Buffer) -> Ask {
+    if v.once { v.once = false; v.enter_again(mut b) }
+    .None
+}
+
+fn Vim.enter_again(mut v: Vim, mut b: chum.edit.Buffer) {
+    v.begin(mut b)
+    v.enter(.Insert, 1, false)
+    v.dot = Dot { rest: ['i'] }
+}
+
+// Doing commands
+
+/// Starts a change: whatever follows, until `end`, undoes as one.
+fn Vim.begin(mut v: Vim, mut b: chum.edit.Buffer) {
+    b.place(v.cur, false)
+    b.hold(v.joined)
+    v.joined = true
+    v.rev = b.rev
+    if v.page.marks.len() > 0 {
+        if v.kept.len() >= JUMPS { let _ = try v.kept.remove(0) }
+        v.kept.push((b.group, v.page.marks.clone()))
+    }
+}
+
+/// Remembers `c` as the change that `.` does again.
+fn Vim.set_dot(mut v: Vim, c: Cmd) { v.dot = Dot { reg: c.reg, count: c.count, rest: c.rest.clone() } }
+
+/// The column to keep to when moving up and down.
+fn Vim.column_now(v: Vim, t: str) -> u64 { v.want ?? column(t, v.cur, v.selecting() && v.cur < v.from) }
+
+/// Does a whole command.
+fn Vim.run(mut v: Vim, mut b: chum.edit.Buffer, c: Cmd) -> Ask {
+    v.aimed = v.column_now(b.text)
+    let way = v.motion(b.text, c)
+    match way {
+        .Not => ()
+        .Fail => return v.fail()
+        .Ask(ask) => { v.held = .Some(c.clone()); return ask }
+        .To(g) => return v.finish(mut b, c, g)
+        .Say(text) => { let _ = v.fail(); return .Tell { text: text.clone() } }
+    }
+    if c.op != 0 { return v.fail() }
+    if v.selecting() { v.run_visual(mut b, c) } else { v.run_normal(mut b, c) }
+}
+
+/// Goes where a motion leads, or applies the operator over it.
+fn Vim.finish(mut v: Vim, mut b: chum.edit.Buffer, c: Cmd, g: Goal) -> Ask {
+    if g.jump { v.jump_from_here(b.text) }
+    if g.short {
+        v.want = .None
+        if v.selecting() && c.pre == 0 && (c.key == 'i' || c.key == 'a') { v.from = g.from }
+        v.cur = if v.selecting() { g.at } else { on_char(b.text, g.at) }
+        return v.fail()
+    }
+    if c.op != 0 {
+        let want = v.aimed
+        let a = area(b.text, g, c, c.op)
+        // `$` and `|` choose a column themselves, and moving a line in or out goes back to it.
+        if (c.op == '<' || c.op == '>') && !(a.lines && !a.pulled) { want = if c.pre == 'g' && c.key == '_' { FAR } else { g.want ?? want } }
+        return v.operate(mut b, c, a, g.big, want)
+    }
+    if v.selecting() && (c.key == 'i' || c.key == 'a') && c.pre == 0 {
+        if !g.keep { v.mode = if g.lines { .Lines } else { .Visual } }
+        v.from = g.from
+    }
+    v.cur = if v.mode is .Normal { on_char(b.text, g.at) } else { g.at }
+    v.want = g.want
+    .None
+}
+
+/// Applies Vim's rules about where an operator's text ends.
+priv fn area(t: str, g: Goal, c: Cmd, op: u32) -> Area {
+    let lo = std.num.min(g.from, g.at)
+    let hi = std.num.max(g.from, g.at)
+    let lines = g.lines
+    let incl = g.incl
+    if c.force == 'V' { lines = true } else if c.force == 'v' { incl = !lines && !incl; lines = false }
+    let tall = line_lo(t, lo) != line_lo(t, hi)
+    if lines { return Area { lo, hi, lines, tall, at: lo } }
+    let pulled = false
+    if !incl && !g.fixed && bol(t, hi) && tall {
+        // An end at the start of a line goes back to the end of the line before, and takes whole
+        // lines if it began in the indent.
+        pulled = true
+        hi -= 1
+        tall = line_lo(t, lo) != line_lo(t, hi)
+        if in_indent(t, lo) { return Area { lo, hi, lines: true, tall, at: lo, pulled } }
+        if !bol(t, hi) { hi = prev(t, hi); incl = true }
+    }
+    if incl && !eol(t, hi) { hi = next(t, hi) }
+    if op == 'd' && tall && c.force == 0 {
+        let i = hi
+        while blank_at(t, i) { i += 1 }
+        if eol(t, i) && in_indent(t, lo) { return Area { lo, hi, lines: true, tall, at: lo, pulled } }
+    }
+    Area { lo, hi, lines: false, tall, at: lo, pulled, empty: lo == hi && !incl, short: !incl }
+}
+
+/// The selection as an operator sees it.
+fn Vim.selected(v: Vim, t: str, whole: bool) -> Area {
+    let lo = std.num.min(v.from, v.cur)
+    let hi = std.num.max(v.from, v.cur)
+    let tall = line_lo(t, lo) != line_lo(t, hi)
+    if v.mode is .Lines || whole { return Area { lo, hi, lines: true, tall, at: if v.again_at is .Some(x) { x } else if v.cur < line_lo(t, v.from) { v.cur } else { line_lo(t, lo) } } }
+    if eol(t, hi) { if hi < t.len() { hi += 1; tall = true } } else { hi = next(t, hi) }
+    Area { lo, hi, lines: false, tall, at: lo, empty: lo == hi }
+}
+
+/// Leaves Visual mode, remembering the selection.
+fn Vim.leave_visual(mut v: Vim, t: str) {
+    v.again_at = .None
+    v.area = .Some((v.mode, spot(t, v.from), spot(t, v.cur)))
+    let lo = std.num.min(v.from, v.cur)
+    let hi = std.num.max(v.from, v.cur)
+    v.page.marks.insert('<', if v.mode is .Lines { Spot { line: line_no(t, lo), col: 0 } } else { spot(t, lo) })
+    v.page.marks.insert('>', if v.mode is .Lines { Spot { line: line_no(t, hi), col: FAR } } else { spot(t, hi) })
+}
+
+// Registers
+
+fn Vim.set_reg(mut v: Vim, name: u32, text: str, lines: bool) {
+    if name == '_' { return }
+    if name >= 'A' && name <= 'Z' {
+        let key = name + 32
+        let old = v.regs.lookup(key) ?? Reg {}
+        // A macro can keep adding to a register, even the one it's playing from.
+        v.spend(old.text.len() * 4)
+        if old.text.len() > HEAP { return }
+        let sum = if old.text.is_empty() && !old.lines { text.clone() } else if old.lines || lines { "${old.text}\n$text" } else { "${old.text}$text" }
+        v.regs.insert(key, Reg { text: sum, lines: old.lines || lines })
+        v.last_reg = key
+        return
+    }
+    v.regs.insert(name, Reg { text: text.clone(), lines })
+    v.last_reg = name
+}
+
+/// Files text that was deleted, as Vim does: a small bit in `"-`, and anything with a line break
+/// in `"1`, moving older ones along.
+fn Vim.file_deleted(mut v: Vim, name: u32, text: str, lines: bool, tall: bool, big: bool) {
+    if name == '_' { return }
+    let named = name != 0 && name != '"'
+    if named { v.set_reg(name, text, lines) }
+    if lines || tall || big {
+        let k: u32 = '9'
+        while k > '1' { if v.regs.lookup(k - 1) is .Some(r) { v.regs.insert(k, move r) }; k -= 1 }
+        v.regs.insert('1', Reg { text: text.clone(), lines })
+        if !(name >= 'A' && name <= 'Z') { v.last_reg = '1' }
+    }
+    if !named && !lines && !tall { v.set_reg('-', text, false) }
+}
+
+/// What's in a register, or none if it's empty.
+fn Vim.reg(v: Vim, name: u32) -> Option<Reg> {
+    if name == '/' { return if v.search.text.is_empty() { .None } else { .Some(Reg { text: v.search.text.clone() }) } }
+    if name == ':' { return if v.last_ex.is_empty() { .None } else { .Some(Reg { text: v.last_ex.clone() }) } }
+    if name == '%' { return .Some(Reg { text: v.note.clone() }) }
+    if name == '.' {
+        let out: str = ""
+        for k in v.dot.typed { if k == ENTER { out.push("\n") } else if k >= 32 && k != RUB { std.text.push_scalar(mut out, k) } }
+        return .Some(Reg { text: out })
+    }
+    let key = if name == 0 || name == '"' { v.last_reg } else if name == '*' { '+' } else if name >= 'A' && name <= 'Z' { name + 32 } else { name }
+    v.regs.lookup(key)
+}
+
+// Operators
+
+/// Applies `c.op` to `a`. `want` is the column the cursor goes back to after whole lines.
+fn Vim.operate(mut v: Vim, mut b: chum.edit.Buffer, c: Cmd, a: Area, big: bool, want: u64) -> Ask {
+    let op = c.op
+    // Moving lines in or out always takes all of them.
+    let whole = a.lines || op == '<' || op == '>'
+    let lo = if whole { line_lo(b.text, a.lo) } else { a.lo }
+    let hi = if whole { line_hi(b.text, a.hi) } else { a.hi }
+    if op != 'y' && !v.selecting() { v.set_dot(c) }
+    let was_visual = v.selecting()
+    if was_visual { v.leave_visual(b.text); v.mode = .Normal }
+    v.cur = a.at
+    v.want = .None
+    if op == 'y' {
+        let text = b.text[lo..hi].clone()
+        v.page.marks.insert('[', spot(b.text, lo))
+        v.page.marks.insert(']', spot(b.text, if hi > lo { last_in(b.text, lo, hi) } else { lo }))
+        if c.reg == '+' || c.reg == '*' { return .Copy { text: if a.lines { "$text\n" } else { text } } }
+        v.set_reg(if c.reg == 0 || c.reg == '"' { '0' } else { c.reg }, text, a.lines)
+        return .None
+    }
+    if op == '<' || op == '>' {
+        let last = line_no(b.text, hi)
+        let start = spot(b.text, a.lo)
+        v.begin(mut b)
+        v.indent(mut b, lo, hi, op == '>', if was_visual { std.num.max(c.count, 1) } else { 1 }, false)
+        v.end(mut b, lo)
+        v.note_change(b.text, lo)
+        v.mark_put(b.text, lo, line_hi(b.text, line_start(b.text, last)))
+        v.page.marks.insert('[', start)
+        v.cur = at_column(b.text, lo, want, false)
+        return .None
+    }
+    if is_case(op) {
+        v.begin(mut b)
+        let new = recase(b.text[lo..hi], op)
+        b.swap(chum.edit.Span { lo, hi }, new, a.at)
+        v.end(mut b, lo)
+        v.mark_put(b.text, lo, lo + new.len())
+        return .None
+    }
+    // Once every line is gone, there's nothing left to delete.
+    let hollow = v.hollow && b.text.is_empty()
+    if hollow && op == 'd' { return .None }
+    let text = b.text[lo..hi].clone()
+    let copy: Ask = if c.reg == '+' || c.reg == '*' { .Copy { text: if a.lines { "$text\n" } else { text.clone() } } } else { .None }
+    let nothing = !a.lines && lo == hi
+    if !hollow && (if op == 'c' { !a.empty } else { !nothing }) {
+        // From the start of one line to the start of another, it's kept as whole lines.
+        if !a.lines && a.tall && a.short && bol(b.text, lo) && bol(b.text, hi) { v.file_deleted(c.reg, b.text[lo..hi - 1].clone(), true, true, big) }
+        else { v.file_deleted(c.reg, text, a.lines, a.tall, big) }
+    }
+    if op == 'd' {
+        if nothing { return .None }
+        let first = spot(b.text, lo)
+        v.begin(mut b)
+        v.remove(mut b, a, lo, hi)
+        v.end(mut b, v.cur)
+        if a.lines { v.note_spot(first) }
+        if a.lines && !a.pulled { v.cur = at_column(b.text, v.cur, want, false) }
+        if !a.lines && a.tall {
+            // Vim counts a change that joined lines as being on the line after.
+            v.note_spot(Spot { line: first.line + 1, col: 0 })
+        }
+        v.mark_put(b.text, lo, lo)
+        return copy
+    }
+    // Change: the lines go, but one stays to type on, with its indent.
+    if a.lines && a.tall {
+        // Undo comes back to the second line, as that's the first one to go.
+        let to = line_hi(b.text, lo) + 1
+        v.cur = b.text.floor_char_boundary(std.num.min(to + (a.at - line_lo(b.text, a.at)), line_hi(b.text, to)))
+    }
+    v.begin(mut b)
+    if a.lines {
+        let at = std.num.min(indent_end(b.text, lo), hi)
+        b.swap(chum.edit.Span { lo: at, hi }, "", at)
+        v.cur = at
+        v.bare = true
+    } else {
+        b.swap(chum.edit.Span { lo, hi }, "", lo)
+        v.cur = lo
+    }
+    let bare = v.bare
+    v.follow(mut b)
+    v.note_change(b.text, v.cur)
+    v.enter(.Insert, 1, false)
+    v.bare = bare
+    copy
+}
+
+/// Deletes `lo..hi`, or whole lines, and puts the cursor where Vim does.
+fn Vim.remove(mut v: Vim, mut b: chum.edit.Buffer, a: Area, lo: u64, hi: u64) {
+    let n = b.text.len()
+    if !a.lines { b.swap(chum.edit.Span { lo, hi }, "", lo); v.cur = lo; return }
+    if hi < n { b.swap(chum.edit.Span { lo, hi: hi + 1 }, "", lo); v.cur = first_word(b.text, lo) }
+    else if lo > 0 { b.swap(chum.edit.Span { lo: lo - 1, hi }, "", lo - 1); v.cur = first_word(b.text, lo - 1) }
+    else { b.swap(chum.edit.Span { lo, hi }, "", 0); v.cur = 0; v.hollow = true }
+}
+
+/// Ends a change that began with `begin`, made at `at`.
+fn Vim.end(mut v: Vim, mut b: chum.edit.Buffer, at: u64) {
+    b.release()
+    v.follow(mut b)
+    if b.rev != v.rev { v.note_change(b.text, at) }
+}
+
+/// Ends a change that joined lines. Vim counts the change as being on the line after.
+fn Vim.end_joined(mut v: Vim, mut b: chum.edit.Buffer, from: Spot) {
+    b.release()
+    v.follow(mut b)
+    v.note_spot(Spot { line: from.line + 1, col: 0 })
+    v.page.marks.insert('[', from)
+    v.page.marks.insert(']', Spot { line: from.line, col: FAR })
+}
+
+/// Changes the case of a piece of text: `~` swaps it, `u` lowers it, `U` raises it and `?` is ROT13.
+priv fn recase(text: str, op: u32) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        let one = text[i..i + d.len].clone()
+        i += d.len
+        if op == '?' {
+            let c: u32 = d.c
+            let low = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+            if low >= 'a' && low <= 'z' { std.text.push_scalar(mut out, if low < 'n' { c + 13 } else { c - 13 }) } else { out.push(one) }
+            continue
+        }
+        let up = std.text.upper(one)
+        let down = std.text.lower(one)
+        // Letters that become two, such as ß, stay as they are.
+        let to = if op == 'U' || (op == '~' && one == down) { up } else { down }
+        out.push(if std.text.decode_char(to, 0).len == to.len() { to } else { one })
+    }
+    out
+}
+
+/// Moves lines `lo..hi` in or out by `n` steps. Empty lines stay empty.
+fn Vim.indent(mut v: Vim, mut b: chum.edit.Buffer, lo: u64, hi: u64, more: bool, n: u64, even: bool) {
+    let out: str = ""
+    let old = b.text[lo..hi].clone()
+    let steps = std.num.min(n, 50)
+    let lines = old.split("\n")
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\n") }
+        let l = lines[i].clone()
+        if l.is_empty() { continue }
+        let end = indent_end(l, 0)
+        let x: u64 = 0
+        for j in 0..end { x += cells(l, j, x) }
+        // Control-T and Control-D go to the next even step.
+        if even { x = if more { x / SHIFT * SHIFT } else { (x + SHIFT - 1) / SHIFT * SHIFT } }
+        let to = if more { x + steps * SHIFT } else { x.saturating_sub(steps * SHIFT) }
+        for _ in 0..to { out.push(" ") }
+        out.push(l[end..])
+    }
+    b.swap(chum.edit.Span { lo, hi }, out, lo)
+}
+
+/// Joins `n` lines from the one at `at`. With `space`, indents go and one space takes their place.
+fn Vim.join(mut v: Vim, mut b: chum.edit.Buffer, at: u64, n: u64, space: bool) {
+    let lo = line_lo(b.text, at)
+    let first = line_hi(b.text, at)
+    let out: str = ""
+    let cur = first
+    // The last character of the line before this one, or 0 if that line was empty.
+    let end: u8 = if first > lo { b.text.byte(first - 1) } else { 0 }
+    let hi = first
+    for _ in 1..n {
+        if hi >= b.text.len() { break }
+        let to = hi + 1
+        hi = line_hi(b.text, to)
+        if space { while blank_at(b.text, to) { to += 1 } }
+        cur = first + out.len()
+        let started = first > lo || !out.is_empty()
+        if space && to < hi && b.text.byte(to) != ')' && started && end != '\t' && end != ' ' { out.push(" ") }
+        out.push(b.text[to..hi])
+        end = if to < hi { b.text.byte(hi - 1) } else { 0 }
+    }
+    b.swap(chum.edit.Span { lo: first, hi }, out, cur)
+    v.cur = on_char(b.text, cur)
+}
+
+/// `p` and `P`, over the selection if there is one.
+fn Vim.put(mut v: Vim, mut b: chum.edit.Buffer, c: Cmd) -> Ask {
+    let .Some(r) = v.reg(if c.reg == '*' { '+' } else { c.reg }) else { return v.fail() }
+    let n = std.num.max(c.count, 1)
+    let after = c.pre == 'g'
+    let once: str = r.text.clone()
+    if n > 1 && once.len() * n > HEAP { let _ = v.fail(); return .Tell { text: "That’s too much text to put" } }
+    let text: str = ""
+    for i in 0..n { if i > 0 && r.lines { text.push("\n") }; text.push(once) }
+    let long = once.contains("\n")
+    if v.selecting() { return v.put_over(mut b, c, r, text) }
+    v.set_dot(c)
+    v.begin(mut b)
+    if r.lines {
+        let lo = line_lo(b.text, v.cur)
+        let hi = line_hi(b.text, v.cur)
+        let at = if c.key == 'p' { hi } else { lo }
+        if c.key == 'p' { b.swap(chum.edit.Span { lo: at, hi: at }, "\n$text", at + 1); at += 1 } else { b.swap(chum.edit.Span { lo: at, hi: at }, "$text\n", at) }
+        v.cur = first_word(b.text, at)
+        let end = at + text.len()
+        if after { v.cur = if end < b.text.len() { end + 1 } else { line_lo(b.text, end) } }
+        v.end(mut b, at)
+        v.mark_put(b.text, at, end)
+    } else {
+        let at = if c.key == 'p' && !eol(b.text, v.cur) { next(b.text, v.cur) } else { v.cur }
+        b.swap(chum.edit.Span { lo: at, hi: at }, text, at)
+        let end = at + text.len()
+        v.cur = if after { end } else if long || text.is_empty() { if text.is_empty() { v.cur } else { at } } else { last_in(b.text, at, end) }
+        // The cursor may stand past the last letter here, as if typing were about to go on.
+        v.end(mut b, at)
+        v.mark_put(b.text, at, end)
+    }
+    v.want = .None
+    .None
+}
+
+fn Vim.mark_put(mut v: Vim, t: str, lo: u64, hi: u64) {
+    v.page.marks.insert('[', spot(t, lo))
+    v.page.marks.insert(']', spot(t, last_in(t, lo, hi)))
+}
+
+/// Puts `text` in place of the selection.
+fn Vim.put_over(mut v: Vim, mut b: chum.edit.Buffer, c: Cmd, r: Reg, text: str) -> Ask {
+    let a = v.selected(b.text, false)
+    let lo = if a.lines { line_lo(b.text, a.lo) } else { a.lo }
+    let hi = if a.lines { line_hi(b.text, a.hi) } else { a.hi }
+    v.dot_shape(b.text, c)
+    v.leave_visual(b.text)
+    v.mode = .Normal
+    let gone = b.text[lo..hi].clone()
+    let hollow = v.hollow && b.text.is_empty()
+    v.cur = a.at
+    v.begin(mut b)
+    let at = lo
+    if a.lines || !r.lines {
+        b.swap(chum.edit.Span { lo, hi }, text, lo)
+    } else {
+        // Whole lines split the line they go into.
+        b.swap(chum.edit.Span { lo, hi }, if hollow { "\n$text" } else { "\n$text\n" }, lo)
+        at = lo + 1
+    }
+    let end = at + text.len()
+    let whole = a.lines || r.lines
+    v.cur = if whole { first_word(b.text, at) } else if text.contains("\n") { at } else { last_in(b.text, at, end) }
+    if c.pre == 'g' { v.cur = if !whole { end } else if end < b.text.len() { end + 1 } else { line_lo(b.text, end) } }
+    v.end(mut b, at)
+    v.mark_put(b.text, at, end)
+    // What was just put is what `gv` selects now.
+    v.page.marks.insert('<', v.page.marks.lookup('[') ?? Spot { line: 0, col: 0 })
+    v.page.marks.insert('>', v.page.marks.lookup(']') ?? Spot { line: 0, col: 0 })
+    if v.area is .Some(old) { v.area = .Some((old.0, spot(b.text, at), spot(b.text, last_in(b.text, at, end)))) }
+    if c.key == 'p' && !(gone.is_empty() && (!a.lines || hollow)) { v.file_deleted(0, gone, a.lines, a.tall, false) }
+    v.want = .None
+    .None
+}
+
+/// Remembers a Visual command and the size of its selection for `.`.
+fn Vim.dot_shape(mut v: Vim, t: str, c: Cmd) {
+    v.set_dot(c)
+    let lo = std.num.min(v.from, v.cur)
+    let hi = std.num.max(v.from, v.cur)
+    let tall = line_no(t, hi) - line_no(t, lo) + 1
+    let end = column(t, hi, true)
+    if !eol(t, hi) { end += cells(t, hi, end) - 1 }
+    let wide = if v.want == .Some(FAR) { FAR } else if tall > 1 { end } else { end - column(t, lo, true) + 1 }
+    v.dot.shape = .Some(Shape { lines: v.mode is .Lines, tall, wide })
+}
+
+/// `.`: does the last change again.
+fn Vim.repeat(mut v: Vim, t: str, count: u64) -> Ask {
+    if v.dot.rest.is_empty() { return v.fail() }
+    let d = v.dot.clone()
+    if count > 0 && d.shape is .None { d.count = count }
+    // Putting back numbered registers goes on to the next one each time.
+    if d.reg >= '1' && d.reg < '9' { d.reg += 1 }
+    if d.shape is .Some(s) {
+        v.again_at = .Some(v.cur)
+        v.from = v.cur
+        v.mode = if s.lines { .Lines } else { .Visual }
+        for _ in 1..s.tall { let hi = line_hi(t, v.cur); if hi < t.len() { v.cur = hi + 1 } }
+        if !s.lines { v.cur = at_column(t, v.cur, if s.wide == FAR { FAR } else if s.tall > 1 { s.wide } else { column(t, v.from, true) + s.wide - 1 }, true) }
+    }
+    let keys: Vec<u32> = []
+    if d.reg != 0 { keys.push('"'); keys.push(d.reg) }
+    if d.count > 0 { keys.append_move(keys_of("${d.count}")) }
+    for k in d.rest { keys.push(k) }
+    for k in d.typed { keys.push(k) }
+    v.feed(keys)
+    .None
+}
+
+/// A piece of text as keys.
+priv fn keys_of(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for ch in text.chars() { out.push(plain(ch)) }
+    out
+}
+
+/// Uses up some of the work one key may set off.
+fn Vim.spend(mut v: Vim, bytes: u64) { v.fuel = v.fuel.saturating_sub(bytes) }
+
+/// Puts keys ahead of any still waiting.
+fn Vim.feed(mut v: Vim, keys: Vec<u32>) {
+    v.spend(keys.len() * 100)
+    for i in 0..keys.len() { v.queue.push(keys[keys.len() - 1 - i]) }
+}
+
+// Normal mode
+
+fn Vim.run_normal(mut v: Vim, mut b: chum.edit.Buffer, c: Cmd) -> Ask {
+    let n = std.num.max(c.count, 1)
+    let k = c.key
+    if c.pre == 'g' { return v.run_g(mut b, c, n) }
+    if c.pre == 'z' { return v.run_z(b.text, c) }
+    if c.pre == 'Z' { return if k == 'Z' || k == 'Q' { .Hide } else { v.fail() } }
+    if c.pre != 0 {
+        if k == 's' { return .Typo { back: c.pre == '[' } }
+        return v.fail()
+    }
+    // These stand for an operator and a motion.
+    let long = match k { 'x' => "dl", 'X' => "dh", 'D' => "d$$", 'C' => "c$$", 's' => "cl", 'S' => "cc", 'Y' => "y$$", _ => "" }
+    if !long.is_empty() {
+        let d = Cmd { reg: c.reg, count: c.count }
+        let i: u64 = 0
+        let _ = parse(keys_of(long), false, false, mut d, mut i)
+        return v.run(mut b, d)
+    }
+    match k {
+        'i' => { v.start(mut b, c, v.cur, n, false); return .None }
+        'a' => { v.start(mut b, c, if eol(b.text, v.cur) { v.cur } else { next(b.text, v.cur) }, n, false); return .None }
+        'I' => { v.start(mut b, c, indent_end(b.text, v.cur), n, false); return .None }
+        'A' => { v.start(mut b, c, line_hi(b.text, v.cur), n, false); return .None }
+        'o' | 'O' => { v.open(mut b, c, n); return .None }
+        'R' => { v.start(mut b, c, v.cur, n, false); v.mode = .Replace; v.over = []; return .None }
+        'v' | 'V' => {
+            v.mode = if k == 'v' { .Visual } else { .Lines }
+            v.from = v.cur
+            if c.count > 1 { if k == 'v' { for _ in 1..n { if !eol(b.text, v.cur) { v.cur = next(b.text, v.cur) } } } else { v.cur = at_column(b.text, down(b.text, v.cur, n - 1) ?? v.cur, v.column_now(b.text), true) } }
+            return .None
+        }
+        'J' => return v.join_lines(mut b, c)
+        'p' | 'P' => {
+            if c.reg == '+' || c.reg == '*' { v.held = .Some(c.clone()); return .Paste }
+            return v.put(mut b, c)
+        }
+        'r' => return v.replace_chars(mut b, c, n)
+        '~' => {
+            if line_empty(b.text, v.cur) { return v.fail() }
+            v.set_dot(c)
+            let hi = v.cur
+            for _ in 0..n { if !eol(b.text, hi) { hi = next(b.text, hi) } }
+            v.begin(mut b)
+            let new = recase(b.text[v.cur..hi], '~')
+            let end = v.cur + new.len()
+            b.swap(chum.edit.Span { lo: v.cur, hi }, new, end)
+            v.end(mut b, v.cur)
+            v.mark_put(b.text, v.cur, end)
+            v.cur = on_char(b.text, end)
+            v.want = .None
+            return .None
+        }
+        'u' => return v.undo(mut b, true, n)
+        18 => return v.undo(mut b, false, n)
+        '.' => return v.repeat(b.text, c.count)
+        'm' => return v.set_mark(b.text, c.arg)
+        'q' => return v.record(c)
+        '@' | 'Q' => return v.play(c, n)
+        '&' => { let known = v.last_sub is .Some(_); return if known { v.ex(mut b, "&&", c) } else { v.fail() } }
+        ':' => return v.ex(mut b, c.line, c)
+        1 | 24 => return v.add(mut b, c, if k == 1 { n.to_i64() } else { 0 - n.to_i64() })
+        15 => return v.travel(mut b, c, true, n)
+        9 => return v.travel(mut b, c, false, n)
+        30 => { if v.other.is_empty() { return v.fail() }; v.held = .Some(Cmd {}); return .Visit { note: v.other.clone() } }
+        4 | 21 | 6 | 2 | 5 | 25 => return .Scroll { key: k, n: c.count }
+        12 => { v.lit = false; return .None }
+        _ => ()
+    }
+    v.fail()
+}
+
+/// `q`: starts recording into a register, or stops.
+fn Vim.record(mut v: Vim, c: Cmd) -> Ask {
+    if v.recording != 0 {
+        // The key that stops recording isn't part of it.
+        let _ = try v.tape.pop()
+        let text: str = ""
+        for t in v.tape { std.text.push_scalar(mut text, t) }
+        let name = v.recording
+        v.recording = 0
+        let last = v.last_reg
+        v.set_reg(name, text, false)
+        v.last_reg = last
+        v.last_macro = name
+        return .None
+    }
+    if !((c.arg >= 'a' && c.arg <= 'z') || (c.arg >= 'A' && c.arg <= 'Z') || (c.arg >= '0' && c.arg <= '9') || c.arg == '"') { return v.fail() }
+    v.recording = c.arg
+    v.tape = []
+    .None
+}
+
+/// `@` and `Q`: plays a register's keys.
+fn Vim.play(mut v: Vim, c: Cmd, n: u64) -> Ask {
+    let name = if c.key == 'Q' || c.arg == '@' { v.last_macro } else { c.arg }
+    if name == 0 { return v.fail() }
+    let .Some(r) = v.reg(name) else { return v.fail() }
+    v.last_macro = name
+    let keys: Vec<u32> = []
+    for _ in 0..std.num.min(n, PLAY / (r.text.len() + 1) + 1) {
+        if name == ':' { keys.push(':') }
+        keys.append_move(keys_of(r.text))
+        if r.lines || name == ':' { keys.push(ENTER) }
+    }
+    v.feed(keys)
+    .None
+}
+
+fn Vim.join_lines(mut v: Vim, mut b: chum.edit.Buffer, c: Cmd) -> Ask {
+    let lines = std.num.max(c.count, 2)
+    let left = last_line(b.text) - line_no(b.text, v.cur) + 1
+    if lines > left && lines <= 2 { return v.fail() }
+    let d = c.clone()
+    if c.count > left { d.count = left }
+    v.set_dot(d)
+    v.want = .None
+    if left < 2 { v.cur = line_lo(b.text, v.cur); return .None }
+    let from = spot(b.text, line_hi(b.text, v.cur))
+    v.begin(mut b)
+    v.join(mut b, v.cur, std.num.min(lines, left), c.pre != 'g')
+    v.end_joined(mut b, from)
+    .None
+}
+
+/// Commands that start with `g`.
+fn Vim.run_g(mut v: Vim, mut b: chum.edit.Buffer, c: Cmd, n: u64) -> Ask {
+    match c.key {
+        'J' => return v.join_lines(mut b, c)
+        'p' | 'P' => {
+            if c.reg == '+' || c.reg == '*' { v.held = .Some(c.clone()); return .Paste }
+            let ask = v.put(mut b, c)
+            return ask
+        }
+        'v' => {
+            let .Some(a) = v.area else { return v.fail() }
+            v.mode = a.0
+            v.from = reach(b.text, a.1)
+            v.cur = reach(b.text, a.2)
+            return .None
+        }
+        'i' => {
+            let at = if v.page.marks.lookup('^') is .Some(s) { let lo = line_start(b.text, s.line); std.num.min(lo + s.col, line_hi(b.text, lo)) } else { v.cur }
+            // Doing it again goes by the cursor, not by the last place.
+            v.start(mut b, Cmd { rest: ['i'], count: c.count }, b.text.floor_char_boundary(at), n, false)
+            return .None
+        }
+        'I' => { v.start(mut b, c, line_lo(b.text, v.cur), n, false); return .None }
+        ';' => return v.revisit(b.text, true, n)
+        ',' => return v.revisit(b.text, false, n)
+        'x' | 'f' => return .Follow
+        '&' => { if v.last_sub is .None { return v.fail() }; return v.ex(mut b, "%s//~/&", c) }
+        _ => ()
+    }
+    v.fail()
+}
+
+fn Vim.run_z(mut v: Vim, t: str, c: Cmd) -> Ask {
+    if c.count > 0 && (c.key == 't' || c.key == 'z' || c.key == 'b' || c.key == ENTER || c.key == '.' || c.key == '-') {
+        let want = v.column_now(t)
+        v.jump_from_here(t)
+        v.cur = at_column(t, line_start(t, std.num.min(c.count, last_line(t) + 1) - 1), want, false)
+    }
+    match c.key {
+        't' | 'z' | 'b' => return .Put { key: c.key }
+        ENTER | '.' | '-' => {
+            v.cur = first_word(t, v.cur)
+            v.want = .None
+            return .Put { key: if c.key == ENTER { 't' } else if c.key == '.' { 'z' } else { 'b' } }
+        }
+        '=' => return .Fixes
+        'g' => return .Learn
+        _ => ()
+    }
+    v.fail()
+}
+
+/// `m`.
+fn Vim.set_mark(mut v: Vim, t: str, name: u32) -> Ask {
+    let s = spot(t, v.cur)
+    if name == '`' || name == '\'' { v.remember(s) }
+    else if name >= 'A' && name <= 'Z' { v.marks.insert(name, Jump { note: v.note.clone(), spot: s }) }
+    else if (name >= 'a' && name <= 'z') || name == '[' || name == ']' || name == '<' || name == '>' { v.page.marks.insert(name, s) }
+    else { return v.fail() }
+    .None
+}
+
+/// `u` and Control-R.
+fn Vim.undo(mut v: Vim, mut b: chum.edit.Buffer, back: bool, n: u64) -> Ask {
+    for i in 0..n {
+        let want = v.column_now(b.text)
+        let here = spot(b.text, v.cur)
+        let old = if back { "" } else { b.text.clone() }
+        let .Some(u) = b.step_group(back) else { v.want = .None; return if i == 0 { v.fail() } else { .None } }
+        v.remember(here)
+        v.follow(mut b)
+        if back {
+            // Marks on lines that had gone come back with them.
+            for k in v.kept { if k.0 == u.group { for m in k.1.keys() { if m >= 'a' && m <= 'z' { v.page.marks.insert(m, k.1.lookup(m) ?? here) } } } }
+        }
+        let t: view str = b.text
+        // The cursor goes back to where the change began, if that's in or beside what changed.
+        // Otherwise it goes to the first line that did.
+        let from = if back { spot(t, u.before) } else { spot(old, u.before) }
+        let first = line_no(t, std.num.min(u.lo, t.len()))
+        let last = line_no(t, std.num.min(u.hi, t.len()))
+        let to = if from.line + 1 >= first && from.line <= last + 1 { from.line } else { first }
+        if from.line + 1 == to { to -= 1 }
+        let lo = line_start(t, to)
+        v.cur = if from.line == to && line_no(t, lo) == to { on_char(t, t.floor_char_boundary(std.num.min(lo + from.col, line_hi(t, lo)))) } else { at_column(t, lo, want, false) }
+        v.want = .None
+        v.note_change(t, line_start(t, first))
+        v.page.marks.insert('[', Spot { line: first, col: 0 })
+        v.page.marks.insert(']', Spot { line: last, col: 0 })
+    }
+    .None
+}
+
+/// `r`.
+fn Vim.replace_chars(mut v: Vim, mut b: chum.edit.Buffer, c: Cmd, n: u64) -> Ask {
+    let hi = v.cur
+    for _ in 0..n { if eol(b.text, hi) { return v.fail() }; hi = next(b.text, hi) }
+    if c.arg == ESC { return v.fail() }
+    v.set_dot(c)
+    v.begin(mut b)
+    if c.arg == ENTER {
+        // Any number of characters become one line break.
+        let lead = b.text[line_lo(b.text, v.cur)..std.num.min(indent_end(b.text, v.cur), v.cur)].clone()
+        while blank_at(b.text, hi) { hi += 1 }
+        // An indent with nothing after it goes away, but up and down still keep to its column.
+        let want: Option<u64> = .None
+        if eol(b.text, hi) && !lead.is_empty() { want = .Some(column(lead, lead.len(), true)); lead = "" }
+        b.swap(chum.edit.Span { lo: v.cur, hi }, "\n$lead", v.cur + 1)
+        let at = v.cur
+        v.cur = if lead.is_empty() { at + 1 } else { prev(b.text, at + 1 + lead.len()) }
+        v.end(mut b, at)
+        v.want = want
+        return .None
+    } else {
+        let new: str = ""
+        for _ in 0..n { std.text.push_scalar(mut new, c.arg) }
+        v.last_typed = [c.arg]
+        let end = v.cur + new.len()
+        b.swap(chum.edit.Span { lo: v.cur, hi }, new, v.cur)
+        let at = v.cur
+        v.cur = last_in(b.text, at, end)
+        v.end(mut b, at)
+        v.mark_put(b.text, at, end)
+    }
+    v.want = .None
+    .None
+}
+
+/// Control-A and Control-X: adds to the number at or after the cursor.
+fn Vim.add(mut v: Vim, mut b: chum.edit.Buffer, c: Cmd, n: i64) -> Ask {
+    let t: view str = b.text
+    v.set_dot(c)
+    let lo = v.cur
+    while !eol(t, lo) && !(t.byte(lo) >= '0' && t.byte(lo) <= '9') { lo += 1 }
+    if eol(t, lo) { return v.fail() }
+    while !bol(t, lo) && t.byte(lo - 1) >= '0' && t.byte(lo - 1) <= '9' { lo -= 1 }
+    let hi = lo
+    while !eol(t, hi) && t.byte(hi) >= '0' && t.byte(hi) <= '9' { hi += 1 }
+    let digits = hi - lo
+    let minus = !bol(t, lo) && t.byte(lo - 1) == '-'
+    if digits > 15 { return v.fail() }
+    let old = std.num.parse_i64(t[lo..hi]) ?? 0
+    let sum = (if minus { 0 - old } else { old }) + n
+    let new: str = if sum < 0 { "-" } else { "" }
+    let size = "${if sum < 0 { 0 - sum } else { sum }}"
+    // Leading zeros keep the number as wide as it was.
+    if t.byte(lo) == '0' && digits > 1 { for _ in size.len()..std.num.max(digits, size.len()) { new.push("0") } }
+    new.push(size)
+    if minus { lo -= 1 }
+    v.begin(mut b)
+    b.swap(chum.edit.Span { lo, hi }, new, lo)
+    v.end(mut b, lo)
+    v.cur = lo + new.len() - 1
+    v.want = .None
+    .None
+}
+
+// Visual mode
+
+fn Vim.run_visual(mut v: Vim, mut b: chum.edit.Buffer, c: Cmd) -> Ask {
+    let k = c.key
+    let n = std.num.max(c.count, 1)
+    if c.pre == 'g' {
+        if is_case(k) { return v.over_selection(mut b, c, k, false) }
+        if k == 'J' { return v.join_selection(mut b, c, false) }
+        if k == 'v' {
+            let .Some(a) = v.area else { return v.fail() }
+            let now = (v.mode, spot(b.text, v.from), spot(b.text, v.cur))
+            v.mode = a.0
+            v.from = reach(b.text, a.1)
+            v.cur = reach(b.text, a.2)
+            v.area = .Some(now)
+            return .None
+        }
+        if k == 'p' || k == 'P' { return v.put_ask(mut b, c) }
+        return v.fail()
+    }
+    if c.pre == 'z' { return v.run_z(b.text, c) }
+    if c.pre != 0 { return v.fail() }
+    match k {
+        'v' | 'V' => {
+            let to: Mode = if k == 'v' { .Visual } else { .Lines }
+            if v.mode == to { v.leave_visual(b.text); v.mode = .Normal; return .None }
+            v.mode = to
+            return .None
+        }
+        'o' | 'O' => { let at = v.cur; v.cur = v.from; v.from = at; v.want = .None; return .None }
+        'd' | 'x' | RUB => return v.over_selection(mut b, c, 'd', false)
+        'D' | 'X' => return v.over_selection(mut b, c, 'd', true)
+        'c' | 's' => return v.over_selection(mut b, c, 'c', false)
+        'C' | 'S' | 'R' => return v.over_selection(mut b, c, 'c', true)
+        'y' => return v.over_selection(mut b, c, 'y', false)
+        'Y' => return v.over_selection(mut b, c, 'y', true)
+        '~' | 'u' | 'U' => return v.over_selection(mut b, c, k, false)
+        '<' | '>' => return v.over_selection(mut b, c, k, true)
+        'J' => return v.join_selection(mut b, c, true)
+        'p' | 'P' => return v.put_ask(mut b, c)
+        'r' => {
+            if c.arg == ESC { return v.fail() }
+            let a = v.selected(b.text, false)
+            let lo = if a.lines { line_lo(b.text, a.lo) } else { a.lo }
+            let hi = if a.lines { line_hi(b.text, a.hi) } else { a.hi }
+            v.dot_shape(b.text, c)
+            v.leave_visual(b.text)
+            v.mode = .Normal
+            v.cur = a.at
+            v.begin(mut b)
+            let new: str = ""
+            let i = lo
+            while i < hi {
+                if b.text.byte(i) == '\n' { new.push("\n"); i += 1; continue }
+                std.text.push_scalar(mut new, if c.arg == ENTER { '\n' } else { c.arg })
+                i = next(b.text, i)
+            }
+            b.swap(chum.edit.Span { lo, hi }, new, lo)
+            v.cur = lo
+            v.end(mut b, lo)
+            v.want = .None
+            return .None
+        }
+        'I' | 'A' => {
+            // At the start of the first line, or just after the selection.
+            let lo = std.num.min(v.from, v.cur)
+            let hi = std.num.max(v.from, v.cur)
+            let at = if k == 'I' { line_lo(b.text, lo) } else if eol(b.text, hi) { hi } else { next(b.text, hi) }
+            v.leave_visual(b.text)
+            v.mode = .Normal
+            v.start(mut b, Cmd { rest: ['i'] }, at, n, false)
+            return .None
+        }
+        ':' => {
+            let from = line_no(b.text, std.num.min(v.from, v.cur))
+            let to = line_no(b.text, std.num.max(v.from, v.cur))
+            let _ = (from, to)
+            v.leave_visual(b.text)
+            v.mode = .Normal
+            return v.ex(mut b, if c.line.starts_with("'<,'>") { c.line.clone() } else { "'<,'>${c.line}" }, c)
+        }
+        'm' => return v.set_mark(b.text, c.arg)
+        'q' => return v.record(c)
+        '@' | 'Q' => {
+            if !(v.mode is .Lines) { return v.play(c, n) }
+            // Over whole lines, the macro plays on each of them.
+            let name = if k == 'Q' || c.arg == '@' { v.last_macro } else { c.arg }
+            if name == 0 || v.reg(name) is .None { return v.fail() }
+            let line: str = "'<,'>norm @"
+            std.text.push_scalar(mut line, name)
+            v.leave_visual(b.text)
+            v.mode = .Normal
+            v.last_macro = name
+            return v.ex(mut b, line, Cmd {})
+        }
+        '*' | '#' => match v.search_selection(b.text, k == '#', n) {
+            .To(g) => return v.finish(mut b, Cmd { key: 'n' }, g)
+            .Say(text) => { let _ = v.fail(); return .Tell { text: text.clone() } }
+            _ => return v.fail()
+        }
+        4 | 21 | 6 | 2 | 5 | 25 => return .Scroll { key: k, n: c.count }
+        _ => ()
+    }
+    v.fail()
+}
+
+fn Vim.put_ask(mut v: Vim, mut b: chum.edit.Buffer, c: Cmd) -> Ask {
+    if c.reg == '+' || c.reg == '*' { v.held = .Some(c.clone()); return .Paste }
+    v.put(mut b, c)
+}
+
+/// Applies an operator to the selection, or to all of its lines if `whole`.
+fn Vim.over_selection(mut v: Vim, mut b: chum.edit.Buffer, c: Cmd, op: u32, whole: bool) -> Ask {
+    let a = v.selected(b.text, whole)
+    let on_lines = op == '<' || op == '>' || is_case(op)
+    // A line break at the end of the selection isn't part of the words.
+    if on_lines && !a.lines && a.hi > a.lo && b.text.byte(a.hi - 1) == '\n' { a.hi -= 1 }
+    let want = if v.again_at is .Some(x) { column(b.text, x, false) } else { v.column_now(b.text) }
+    if op != 'y' { v.dot_shape(b.text, c) }
+    let d = c.clone()
+    d.op = op
+    v.operate(mut b, d, a, false, want)
+}
+
+fn Vim.join_selection(mut v: Vim, mut b: chum.edit.Buffer, c: Cmd, space: bool) -> Ask {
+    let lo = std.num.min(v.from, v.cur)
+    let hi = std.num.max(v.from, v.cur)
+    let lines = std.num.max(line_no(b.text, hi) - line_no(b.text, lo) + 1, 2)
+    v.dot_shape(b.text, c)
+    let at = v.selected(b.text, false).at
+    v.leave_visual(b.text)
+    v.mode = .Normal
+    v.cur = at
+    if line_no(b.text, lo) + lines - 1 > last_line(b.text) { return v.fail() }
+    let from = spot(b.text, line_hi(b.text, lo))
+    v.begin(mut b)
+    v.join(mut b, lo, lines, space)
+    v.end_joined(mut b, from)
+    v.want = .None
+    .None
+}
+
+// Insert and Replace mode
+
+/// Goes into Insert mode at `at` for command `c`.
+fn Vim.start(mut v: Vim, mut b: chum.edit.Buffer, c: Cmd, at: u64, n: u64, opened: bool) {
+    v.set_dot(c)
+    v.cur = at
+    v.begin(mut b)
+    v.enter(.Insert, n, opened)
+}
+
+fn Vim.enter(mut v: Vim, mode: Mode, n: u64, opened: bool) {
+    v.mode = mode
+    v.once = false
+    v.again = n - 1
+    v.opened = opened
+    v.ins = []
+    // A line that was just opened counts from its start.
+    v.began = v.cur
+    v.bare = false
+    v.want = .None
+}
+
+/// `o` and `O`.
+fn Vim.open(mut v: Vim, mut b: chum.edit.Buffer, c: Cmd, n: u64) {
+    v.set_dot(c)
+    v.begin(mut b)
+    let lo = line_lo(b.text, v.cur)
+    let hi = line_hi(b.text, v.cur)
+    let mark = if v.lists { chum.edit.list_mark(b.text[lo..hi], c.key == 'O') } else { "" }
+    let lead: str = if mark.is_empty() { b.text[lo..indent_end(b.text, lo)].clone() } else { mark.clone() }
+    let at = if c.key == 'o' { hi } else { lo }
+    if c.key == 'o' { b.swap(chum.edit.Span { lo: at, hi: at }, "\n$lead", at + 1 + lead.len()) } else { b.swap(chum.edit.Span { lo: at, hi: at }, "$lead\n", at + lead.len()) }
+    v.cur = b.at
+    v.enter(.Insert, n, true)
+    v.began = v.cur - lead.len()
+    v.follow(mut b)
+    v.note_change(b.text, v.began)
+    v.bare = !lead.is_empty() && mark.is_empty()
+}
+
+/// Adds a register's words to what's being typed.
+fn Vim.type_reg(mut v: Vim, name: u32) {
+    let .Some(r) = v.reg(name) else { return }
+    let keys: Vec<u32> = []
+    for k in keys_of(r.text) { keys.push(if k == '\n' { ENTER } else { k }) }
+    if r.lines { keys.push(ENTER) }
+    v.feed(keys)
+}
+
+fn Vim.insert_key(mut v: Vim, mut b: chum.edit.Buffer, k: u32) -> Ask {
+    // Control-R and Control-V take the key after them.
+    if !v.typed.is_empty() {
+        let was = v.typed[0]
+        v.typed.clear()
+        if was == 18 {
+            if k == ESC { return .None }
+            if k == '+' || k == '*' { v.held = .Some(Cmd {}); return .Paste }
+            v.type_reg(k)
+            return .None
+        }
+        v.ins.push(22)
+        v.ins.push(k)
+        v.bare = false
+        return .Type { ch: k }
+    }
+    if k == ESC || k == 3 { return v.leave_insert(mut b) }
+    if k == 18 || k == 22 { v.typed.push(k); return .None }
+    if k == 1 { v.feed(v.last_typed.clone()); return .None }
+    if k == 5 || k == 25 {
+        // Copies the character below or above.
+        let lo = if k == 5 { down(b.text, v.cur, 1) } else { up(b.text, v.cur, 1) }
+        let at = if lo is .Some(x) { at_column(b.text, x, column(b.text, v.cur, true), true) } else { b.text.len() }
+        if !eol(b.text, at) { v.feed(keys_of(b.text[at..next(b.text, at)])) }
+        return .None
+    }
+    if k == 15 {
+        // One command, then back here.
+        v.dot.typed = v.ins.clone()
+        v.dot.typed.push(ESC)
+        b.release()
+        v.mode = .Normal
+        v.once = true
+        return .None
+    }
+    v.ins.push(k)
+    if k == ENTER || k == 10 { v.bare = false; return .Return }
+    if k == RUB || k == 8 { v.bare = false; return .Rub }
+    if k == 23 || k == 21 {
+        let lo = v.cur
+        if bol(b.text, lo) { lo = lo.saturating_sub(1) }
+        else if k == 21 { let edge = indent_end(b.text, lo); lo = if edge < lo { edge } else { line_lo(b.text, lo) } }
+        else { let _ = word_start(b.text, mut lo) }
+        if lo < v.began && v.began < v.cur { lo = b.text.floor_char_boundary(v.began) }
+        // What this takes away can be undone by itself.
+        b.place(v.cur, false)
+        b.hold(v.joined)
+        v.joined = true
+        if lo < v.cur { b.swap(chum.edit.Span { lo, hi: v.cur }, "", lo) }
+        v.cur = lo
+        return .None
+    }
+    if k == 20 || k == 4 {
+        // In or out a step, keeping the cursor on its letter.
+        let lo = line_lo(b.text, v.cur)
+        let hi = line_hi(b.text, v.cur)
+        let left = hi - v.cur
+        // Where typing began moves with the words.
+        let end = b.text.len()
+        if lo == hi && k == 20 { b.swap(chum.edit.Span { lo, hi }, "  ", lo + SHIFT); v.cur = lo + SHIFT; return .None }
+        // In the indent, it keeps its distance from the words instead.
+        let words = indent_end(b.text, lo)
+        let inside = v.cur < words
+        let gap = column(b.text, words, true).saturating_sub(column(b.text, v.cur, true))
+        v.indent(mut b, lo, hi, k == 20, 1, true)
+        v.cur = if inside { lo + column(b.text, indent_end(b.text, lo), true).saturating_sub(gap) } else { line_hi(b.text, lo) - std.num.min(left, line_hi(b.text, lo) - lo) }
+        if v.began >= lo { v.began = std.num.max(lo, (v.began + b.text.len()).saturating_sub(end)) }
+        return .None
+    }
+    if k < 32 && k != 9 { return .None }
+    v.bare = false
+    .Type { ch: k }
+}
+
+/// Goes back over spaces and one word on this line, as Control-W does.
+priv fn word_start(t: str, mut at: u64) -> bool {
+    while !bol(t, at) && is_blank(t.byte(at - 1)) { at -= 1 }
+    if bol(t, at) { return true }
+    let k = kind(t, prev(t, at), false)
+    while !bol(t, at) && kind(t, prev(t, at), false) == k { at = prev(t, at) }
+    true
+}
+
+/// Escape from Insert mode, typing it all again first if there was a count.
+fn Vim.leave_insert(mut v: Vim, mut b: chum.edit.Buffer) -> Ask {
+    let body = v.ins.clone()
+    if v.again > 0 {
+        let keys: Vec<u32> = []
+        for _ in 0..std.num.min(v.again, PLAY / (body.len() + 1) + 1) {
+            if v.opened { keys.push(ENTER) }
+            for k in body { keys.push(k) }
+        }
+        keys.push(ESC)
+        v.again = 0
+        // What `.` types is one time through.
+        v.dot.typed = body.clone()
+        v.dot.typed.push(ESC)
+        v.last_typed = body.clone()
+        v.echo = true
+        v.feed(keys)
+        return .None
+    }
+    if v.echo { v.echo = false } else { v.dot.typed = body.clone(); v.dot.typed.push(ESC); v.last_typed = body.clone() }
+    let want: Option<u64> = .None
+    if v.bare {
+        // An indent with nothing after it goes away, but up and down still keep to its column.
+        let lo = line_lo(b.text, v.cur)
+        if eol(b.text, v.cur) && line_white(b.text, v.cur) { want = .Some(column(b.text, v.cur, true)); b.swap(chum.edit.Span { lo, hi: v.cur }, "", lo); v.cur = lo }
+    }
+    let here = spot(b.text, v.cur)
+    v.mode = .Normal
+    v.bare = false
+    v.over = []
+    b.release()
+    v.follow(mut b)
+    if !body.is_empty() {
+        // The last change is the last letter typed, or where the last ones were taken away.
+        let last = body[body.len() - 1]
+        let rubbed = last == RUB || last == 8 || last == 23 || last == 21
+        v.note_change(b.text, if rubbed || bol(b.text, v.cur) { v.cur } else { prev(b.text, v.cur) })
+    }
+    v.page.marks.insert('^', here)
+    v.page.marks.insert('[', spot(b.text, std.num.min(v.began, b.text.len())))
+    v.page.marks.insert(']', here)
+    if !bol(b.text, v.cur) { v.cur = prev(b.text, v.cur) }
+    v.want = want
+    .None
+}
+
+fn Vim.replace_key(mut v: Vim, mut b: chum.edit.Buffer, k: u32) -> Ask {
+    if k == ESC || k == 3 { return v.leave_insert(mut b) }
+    v.ins.push(k)
+    if k == RUB || k == 8 {
+        // Puts back what was there.
+        if (try v.over.pop()).ok() is .Some(old) {
+            let lo = prev(b.text, v.cur)
+            b.swap(chum.edit.Span { lo, hi: v.cur }, old, lo)
+            v.cur = lo
+        } else if !bol(b.text, v.cur) { v.cur = prev(b.text, v.cur) }
+        return .None
+    }
+    if k == ENTER || k == 10 {
+        b.swap(chum.edit.Span { lo: v.cur, hi: v.cur }, "\n", v.cur + 1)
+        v.over.push("")
+        v.cur += 1
+        return .None
+    }
+    if k < 32 && k != 9 { return .None }
+    let hi = if eol(b.text, v.cur) { v.cur } else { next(b.text, v.cur) }
+    v.over.push(b.text[v.cur..hi].clone())
+    let new = std.text.from_scalar(k)
+    let to = v.cur + new.len()
+    b.swap(chum.edit.Span { lo: v.cur, hi }, new, to)
+    v.cur = to
+    .None
+}

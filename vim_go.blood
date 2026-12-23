@@ -1,0 +1,548 @@
+/// The motions that depend on more than the text: the cursor's column, the last search, and marks.
+namespace chum.vim
+
+priv enum Way {
+    /// The command isn't a motion.
+    Not
+    Fail
+    To(Goal)
+    Ask(Ask)
+    /// It failed, and there's something to say about it.
+    Say(str)
+}
+
+/// The place `n` lines below, at the start of its line, or none from the last line.
+priv fn down(t: str, at: u64, n: u64) -> Option<u64> {
+    let lo = line_lo(t, at)
+    for i in 0..n {
+        let hi = line_hi(t, lo)
+        if hi >= t.len() { return if i == 0 { .None } else { .Some(lo) } }
+        lo = hi + 1
+    }
+    .Some(lo)
+}
+
+priv fn up(t: str, at: u64, n: u64) -> Option<u64> {
+    let lo = line_lo(t, at)
+    if n > 0 && lo == 0 { return .None }
+    for _ in 0..n { if lo == 0 { break }; lo = line_lo(t, lo - 1) }
+    .Some(lo)
+}
+
+/// Works out where a command leads, if it's a motion.
+fn Vim.motion(mut v: Vim, t: str, c: Cmd) -> Way {
+    let n = std.num.max(c.count, 1)
+    let at = v.cur
+    let k = c.key
+    let op = c.op != 0
+    let picking = v.selecting()
+    let go = Goal { from: at, at }
+    if c.pre == 'g' { return v.motion_g(t, c, n) }
+    if c.pre == '[' || c.pre == ']' { return bracket(t, c, at, n) }
+    if c.pre != 0 { return .Not }
+    if (op || picking) && (k == 'i' || k == 'a') { return v.object(t, c, n) }
+    match k {
+        'h' | RUB | 8 => {
+            let moved = false
+            for _ in 0..n {
+                if !bol(t, go.at) { go.at = prev(t, go.at); moved = true; continue }
+                // Backspace goes on to the line before.
+                if k == 'h' || go.at == 0 { break }
+                go.at -= 1
+                if (c.op == 'd' || c.op == 'c') && !bol(t, go.at) { go.fixed = true }
+                if !picking && (!(c.op == 'd' || c.op == 'c') || bol(t, go.at)) { go.at = on_char(t, go.at) }
+                moved = true
+            }
+            return if moved || op { .To(go) } else { .Fail }
+        }
+        'l' | ' ' => {
+            let moved = false
+            for _ in 0..n {
+                let to = if eol(t, go.at) { go.at } else { next(t, go.at) }
+                if to != go.at && (picking || !eol(t, to)) { go.at = to; moved = true; go.incl = false; continue }
+                if k == ' ' && line_hi(t, go.at) < t.len() {
+                    // The line break counts as a character for operators.
+                    if op && !go.incl && !eol(t, go.at) { go.incl = true; moved = true; continue }
+                    go.at = line_hi(t, go.at) + 1
+                    go.incl = false
+                    moved = true
+                    continue
+                }
+                if op && !eol(t, go.at) { go.incl = true }
+                break
+            }
+            return if moved || op { .To(go) } else { .Fail }
+        }
+        'j' | 14 | 10 | 'k' | 16 => {
+            let back = k == 'k' || k == 16
+            if v.rows && c.count == 0 && !op { return .Ask(.Rows { n: 1, up: back }) }
+            let want = v.column_now(t)
+            let to = if back { up(t, at, n) } else { down(t, at, n) }
+            let .Some(lo) = to else { return .Fail }
+            return .To(Goal { from: at, at: at_column(t, lo, want, picking), lines: true, want: .Some(want) })
+        }
+        '+' | ENTER | '-' => {
+            let to = if k == '-' { up(t, at, n) } else { down(t, at, n) }
+            let .Some(lo) = to else { return .Fail }
+            return .To(Goal { from: at, at: first_word(t, lo), lines: true })
+        }
+        '_' => {
+            let .Some(lo) = down(t, at, n - 1) else { return .Fail }
+            let want = v.column_now(t)
+            // `dd` and `>>` keep the column, and `yy` doesn't move at all.
+            if c.op == 'y' || (c.op == 'd' && c.force != 'v') || c.op == '<' || c.op == '>' { return .To(Goal { from: at, at: if n == 1 { at } else { at_column(t, lo, want, false) }, lines: true }) }
+            return .To(Goal { from: at, at: first_word(t, lo), lines: true })
+        }
+        '0' => { go.at = line_lo(t, at); return .To(go) }
+        '^' => { go.at = first_word(t, at); return .To(go) }
+        '$' => {
+            v.want = .Some(FAR)
+            let .Some(lo) = down(t, at, n - 1) else { return .Fail }
+            let hi = line_hi(t, lo)
+            return .To(Goal { from: at, at: if picking { hi } else { on_char(t, hi) }, incl: true, want: .Some(FAR) })
+        }
+        '|' => return .To(Goal { from: at, at: at_column(t, at, n - 1, picking), want: .Some(n - 1) })
+        'w' | 'W' | 'e' | 'E' => {
+            let big = k == 'W' || k == 'E'
+            let end = k == 'e' || k == 'E'
+            let stop = false
+            // `cw` on a word changes only as far as its end.
+            if !end && c.op == 'c' && !eol(t, at) && !blank_at(t, at) { end = true; stop = true }
+            go.incl = end
+            let ok = if end { word_end(t, mut go.at, n, big, stop, false) } else { word_next(t, mut go.at, n, big, op) }
+            if go.at > at && eol(t, go.at) && !bol(t, go.at) && !picking { go.at = prev(t, go.at); go.incl = true }
+            go.short = !ok && !op
+            return .To(go)
+        }
+        'b' | 'B' => { go.short = !word_back(t, mut go.at, n, k == 'B', false); return .To(go) }
+        '(' | ')' => {
+            v.want = .None
+            if !sentence(t, mut go.at, n, k == '(') { return .Fail }
+            go.jump = true
+            go.big = true
+            if eol(t, go.at) && !bol(t, go.at) && !picking { go.at = prev(t, go.at); go.incl = true }
+            return .To(go)
+        }
+        '{' | '}' => {
+            v.want = .None
+            let .Some(last) = paragraph(t, mut go.at, n, k == '{') else { return .Fail }
+            go.incl = last
+            go.jump = true
+            go.big = true
+            return .To(go)
+        }
+        '%' => {
+            if c.count > 100 { return .Fail }
+            if c.count > 0 {
+                let line = std.num.clamp(((last_line(t) + 1) * c.count + 99) / 100, 1, last_line(t) + 1)
+                return .To(v.to_line(t, line - 1))
+            }
+            let .Some(to) = match_here(t, at) else { return .Fail }
+            return .To(Goal { from: at, at: to, incl: true, jump: true, big: true })
+        }
+        'G' => return .To(v.to_line(t, if c.count > 0 { c.count - 1 } else { std.u64.MAX }))
+        'H' | 'M' | 'L' => return .Ask(.Sight { key: k, n })
+        'f' | 'F' | 't' | 'T' => {
+            v.find = .Some(Find { c: c.arg, back: k == 'F' || k == 'T', till: k == 't' || k == 'T' })
+            return v.seek_char(t, n, false, true)
+        }
+        ';' => return v.seek_char(t, n, false, false)
+        ',' => return v.seek_char(t, n, true, false)
+        '/' | '?' => { v.want = .None; return v.start_search(t, c, n) }
+        'n' | 'N' => {
+            v.want = .None
+            if v.search.text.is_empty() { return .Fail }
+            let back = v.search.back != (k == 'N')
+            let way = v.look(t, at, back, n)
+            // An offset can lead straight back here, so go on to the next one.
+            if way is .To(g) && g.at == at && !g.lines && !v.round && (v.search.end || v.search.off != 0) { return v.look(t, at, back, n + 1) }
+            return way
+        }
+        '*' | '#' => return if picking { .Not } else { v.search_word(t, k == '#', n, true) }
+        '`' | '\'' => return v.to_mark(t, c, true)
+        _ => ()
+    }
+    .Not
+}
+
+/// Line `n`, counting from 0, in the column the cursor is keeping to.
+fn Vim.to_line(v: Vim, t: str, n: u64) -> Goal {
+    let want = v.column_now(t)
+    let lo = if n == std.u64.MAX { line_lo(t, t.len()) } else { line_start(t, n) }
+    Goal { from: v.cur, at: at_column(t, lo, want, v.selecting()), lines: true, jump: true, want: .Some(want) }
+}
+
+/// Motions that start with `g`.
+fn Vim.motion_g(mut v: Vim, t: str, c: Cmd, n: u64) -> Way {
+    let at = v.cur
+    let go = Goal { from: at, at }
+    let picking = v.selecting()
+    match c.key {
+        'g' => return .To(v.to_line(t, n - 1))
+        'j' | 'k' => return .Ask(.Rows { n, up: c.key == 'k' })
+        '0' | '^' | 'm' => return .Ask(.Edge { key: c.key })
+        '$' => return .Ask(.Edge { key: c.key })
+        'e' | 'E' => {
+            go.incl = true
+            go.short = !word_end_back(t, mut go.at, n, c.key == 'E', false)
+            return .To(go)
+        }
+        '_' => {
+            v.want = .Some(FAR)
+            let .Some(lo) = down(t, at, n - 1) else { return .Fail }
+            let p = line_hi(t, lo)
+            while p > lo && blank_at(t, p - 1) { p -= 1 }
+            return .To(Goal { from: at, at: if p > lo { prev(t, p) } else { lo }, incl: true })
+        }
+        'M' => {
+            let wide = column(t, line_hi(t, at), true)
+            let x = if c.count > 0 && c.count <= 100 { wide * c.count / 100 } else { wide / 2 }
+            return .To(Goal { from: at, at: at_column(t, at, x, picking) })
+        }
+        'o' => {
+            let p = std.num.min(n - 1, t.len())
+            return .To(Goal { from: at, at: on_char(t, t.floor_char_boundary(p)), jump: true })
+        }
+        '*' | '#' => return v.search_word(t, c.key == '#', n, false)
+        '`' | '\'' => return v.to_mark(t, Cmd { key: c.key, arg: c.arg }, false)
+        _ => ()
+    }
+    .Not
+}
+
+/// Motions that start with `[` or `]`: brackets around the cursor, and headings.
+priv fn bracket(t: str, c: Cmd, at: u64, n: u64) -> Way {
+    let back = c.pre == '['
+    let k = c.key
+    let go = Goal { from: at, at, jump: true }
+    if (back && (k == '(' || k == '{')) || (!back && (k == ')' || k == '}')) {
+        let found = false
+        for _ in 0..n {
+            let .Some(p) = unclosed(t, go.at, if k == '(' { '(' } else if k == '{' { '{' } else if k == ')' { ')' } else { '}' }, false) else { break }
+            go.at = p
+            found = true
+        }
+        return if found { .To(go) } else { .Fail }
+    }
+    if k == '[' || k == ']' {
+        // `]]` and `[[` go to the next and last heading.
+        if (k == '[') != back { return .Not }
+        let marks = headings(t)
+        let lo = line_lo(t, at)
+        let left = n
+        if back {
+            for i in 0..marks.len() { let h = marks[marks.len() - 1 - i]; if h < lo || (h == lo && at > lo) { go.at = h; left -= 1; if left == 0 { break } } }
+        } else {
+            for h in marks { if h > lo { go.at = h; left -= 1; if left == 0 { break } } }
+        }
+        return if left < n { .To(go) } else { .Fail }
+    }
+    .Not
+}
+
+/// Where each heading's line starts, leaving out anything in a code block.
+priv fn headings(t: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let fenced = false
+    let lo: u64 = 0
+    loop {
+        let hi = line_hi(t, lo)
+        let line: view str = t[lo..hi]
+        if line.trim().starts_with("```") { fenced = !fenced } else if !fenced && chum.flow.heading_mark(line) > 0 { out.push(lo) }
+        if hi >= t.len() { break }
+        lo = hi + 1
+    }
+    out
+}
+
+/// A text object at the cursor, or around the selection.
+fn Vim.object(mut v: Vim, t: str, c: Cmd, n: u64) -> Way {
+    let around = c.key == 'a'
+    let picking = v.selecting()
+    let at = v.cur
+    let lo = v.from
+    v.want = .None
+    // Brackets count as a jump, even when there aren't any.
+    let block = match c.arg { 'b' | 'B' | '(' | ')' | '{' | '}' | '[' | ']' | '<' | '>' => true, _ => false }
+    if block && (!picking || at == lo) { v.jump_from_here(t) }
+    let found: Option<Goal> = match c.arg {
+        'w' | 'W' => word_object(t, at, n, around, c.arg == 'W', picking, lo)
+        's' => sentence_object(t, at, n, around, picking, lo)
+        'p' => paragraph_object(t, at, n, around, picking, v.mode is .Lines, lo)
+        'b' | '(' | ')' => block_object(t, at, n, around, '(', picking, lo)
+        'B' | '{' | '}' => block_object(t, at, n, around, '{', picking, lo)
+        '[' | ']' => block_object(t, at, n, around, '[', picking, lo)
+        '<' | '>' => block_object(t, at, n, around, '<', picking, lo)
+        '"' => quote_object(t, at, n, around, '"', picking, lo)
+        '\'' => quote_object(t, at, n, around, '\'', picking, lo)
+        '`' => quote_object(t, at, n, around, '`', picking, lo)
+        _ => .None
+    }
+    let .Some(g) = found else { return .Fail }
+    // For an operator, an object never ends past the last character on a line.
+    if !picking { g.at = on_char(t, g.at) }
+    .To(g)
+}
+
+/// Goes to the character that `f` and the like looked for. `other` turns round, as `,` does.
+fn Vim.seek_char(v: Vim, t: str, n: u64, other: bool, first: bool) -> Way {
+    let .Some(f) = v.find else { return .Fail }
+    let back = f.back != other
+    let p = v.cur
+    let left = n
+    // Repeating `t` would find the character it's already next to, so skip that one.
+    let skip = !first && n == 1 && f.till
+    while left > 0 {
+        if back {
+            if bol(t, p) { return .Fail }
+            p = prev(t, p)
+        } else {
+            if eol(t, p) { return .Fail }
+            p = next(t, p)
+            if eol(t, p) { return .Fail }
+        }
+        if std.text.decode_char(t, p).c == f.c && !skip { left -= 1 }
+        skip = false
+    }
+    if f.till { p = if back { next(t, p) } else { prev(t, p) } }
+    .To(Goal { from: v.cur, at: p, incl: !back })
+}
+
+/// `` ` `` and `'`.
+fn Vim.to_mark(mut v: Vim, t: str, c: Cmd, jump: bool) -> Way {
+    v.want = .None
+    let line = c.key == '\''
+    let name = if c.arg == '`' { '\'' } else { c.arg }
+    let spot: Option<Spot> = .None
+    if name >= 'A' && name <= 'Z' {
+        let .Some(j) = v.marks.lookup(name) else { return .Fail }
+        if j.note != v.note { return if c.op == 0 { .Ask(.Visit { note: j.note.clone() }) } else { .Fail } }
+        spot = .Some(j.spot)
+    } else if name == '(' || name == ')' || name == '{' || name == '}' {
+        let p = v.cur
+        if name == '(' || name == ')' { let _ = sentence(t, mut p, 1, name == '(') } else { let _ = paragraph(t, mut p, 1, name == '{') }
+        return .To(Goal { from: v.cur, at: if line { first_word(t, p) } else { on_char(t, p) }, lines: line, jump })
+    } else { spot = v.page.marks.lookup(name) }
+    let .Some(s) = spot else { return .Fail }
+    if s.line > last_line(t) { return .Fail }
+    let to = place(t, s)
+    .To(Goal { from: v.cur, at: if line { first_word(t, to) } else { to }, lines: line, jump, big: !line })
+}
+
+// Searching
+
+/// Splits what was typed after `/` into its pattern and where to land, such as `e` or `+1`.
+priv fn split_search(typed: str, mark: u8) -> (str, Option<str>) {
+    let i: u64 = 0
+    let pat: str = ""
+    let set = false
+    while i < typed.len() {
+        let d = std.text.decode_char(typed, i)
+        if d.c == '\\' && i + 1 < typed.len() {
+            let e = std.text.decode_char(typed, i + 1)
+            // `\?` is a plain question mark when searching back.
+            if !(mark == '?' && e.c == '?') { pat.push("\\") }
+            pat.push(typed[i + 1..i + 1 + e.len])
+            i += 1 + e.len
+            continue
+        }
+        if d.c == '[' { set = true } else if d.c == ']' { set = false }
+        if typed.byte(i) == mark && !set { return (pat, .Some(typed[i + 1..].clone())) }
+        pat.push(typed[i..i + d.len])
+        i += d.len
+    }
+    // A `[` that never closes is a plain one, so look again without it.
+    if set && typed.contains(if mark == '/' { "/" } else { "?" }) {
+        let at = typed.rfind(if mark == '/' { "/" } else { "?" }) ?? 0
+        return (typed[..at].clone(), .Some(typed[at + 1..].clone()))
+    }
+    (pat, .None)
+}
+
+fn Vim.start_search(mut v: Vim, t: str, c: Cmd, n: u64) -> Way {
+    let back = c.key == '?'
+    let (pat, tail) = split_search(c.line, if back { '?' } else { '/' })
+    let old = v.search.clone()
+    let s = Search { text: if pat.is_empty() { old.text.clone() } else { pat }, back, smart: if pat.is_empty() { old.smart } else { true } }
+    if tail is .Some(end) {
+        let i: u64 = 0
+        if !end.is_empty() {
+            let b = end.byte(0)
+            if b == 'e' { s.end = true; i = 1 } else if b == 's' || b == 'b' { i = 1 } else if b == '+' || b == '-' || (b >= '0' && b <= '9') { s.line = true }
+        }
+        if i < end.len() {
+            let minus = end.byte(i) == '-'
+            if minus || end.byte(i) == '+' { i += 1 }
+            let k = (try std.num.parse_i64(end[i..])).ok() ?? 1
+            s.off = if minus { 0 - k } else { k }
+        }
+    } else if c.line.is_empty() { s.line = old.line; s.end = old.end; s.off = old.off }
+    if s.text.is_empty() { return .Fail }
+    v.search = s
+    v.look(t, v.cur, back, n)
+}
+
+/// The place of the match `n` along from `at`.
+fn Vim.look(mut v: Vim, t: str, at: u64, back: bool, n: u64) -> Way {
+    v.lit = true
+    let s = v.search.clone()
+    let .Some(p) = compile(s.text, s.smart, !s.smart) else { return .Say("That pattern isn’t complete") }
+    let hits = p.all(t)
+    if hits.is_empty() { return .Say("No match for “${s.text}”") }
+    let from = at.to_i64()
+    let left = n
+    let i: u64 = 0
+    if !s.line && s.off != 0 {
+        // Step back by the offset first, or it would find the same match again.
+        let q = at
+        let k = if s.off > 0 { s.off } else { 0 - s.off }
+        let stuck = false
+        while k > 0 { if (if s.off > 0 { decl(t, mut q) } else { incl(t, mut q) }) == -1 { stuck = true; break }; k -= 1 }
+        from = if stuck { if s.off > 0 { -1 } else { t.len().to_i64() + 1 } } else { q.to_i64() }
+    }
+    let at_hit: u64 = 0
+    let round = false
+    while left > 0 {
+        let (found, over) = step_hit(t, hits, from, back, s.end && (back || left == n))
+        at_hit = found
+        if over { round = true }
+        let h = hits[at_hit]
+        i = if !s.end { h.lo() } else if h.long { h.hi() } else if h.hi() > h.lo() { last_place(t, h.hi()) } else { h.lo() }
+        from = i.to_i64()
+        left -= 1
+    }
+    v.round = round
+    let to = i
+    if s.line {
+        let line = std.num.clamp(line_no(t, to).to_i64() + s.off, 0, last_line(t).to_i64()).to_u64()
+        return .To(Goal { from: v.cur, at: line_start(t, line), lines: true, jump: true })
+    }
+    let k = if s.off > 0 { s.off } else { 0 - s.off }
+    while k > 0 { if (if s.off > 0 { incl(t, mut to) } else { decl(t, mut to) }) == -1 { break }; k -= 1 }
+    .To(Goal { from: v.cur, at: if v.selecting() { to } else { on_char(t, to) }, incl: s.end, jump: true, big: true })
+}
+
+/// The last place in a match that ends at `hi`. One that ends at a line's start stops before it.
+priv fn last_place(t: str, hi: u64) -> u64 { if bol(t, hi) { hi.saturating_sub(1) } else { prev(t, hi) } }
+
+/// The next match after `from`, or the last one before it, going round at the ends. With `end`, it
+/// goes by where matches end. Also says whether it had to go round.
+priv fn step_hit(t: str, hits: Vec<Hit>, from: i64, back: bool, end: bool) -> (u64, bool) {
+    let n = hits.len()
+    if back {
+        // From the start of a line, that line doesn't count.
+        let top = from >= 0 && from.to_u64() <= t.len() && bol(t, from.to_u64())
+        for i in 0..n {
+            let h = hits[n - 1 - i]
+            if top && h.lo().to_i64() >= from { continue }
+            if (if end { h.hi().to_i64() - (if h.long { 0 } else { 1 }) } else { h.lo().to_i64() }) < from { return (n - 1 - i, false) }
+        }
+        return (n - 1, true)
+    }
+    // It starts with this line, so a match that began on an earlier one doesn't count.
+    if from < 0 || from > t.len().to_i64() { return (0, true) }
+    let top = line_lo(t, from.to_u64())
+    let edge = line_hi(t, from.to_u64())
+    for i in 0..n {
+        let h = hits[i]
+        if h.lo() < top { continue }
+        if h.lo() > edge { return (i, false) }
+        // A match at a line's end counts from the last character on it.
+        let over = h.long || (h.hi() > h.lo() && bol(t, h.hi()))
+        if end && over { return (i, false) }
+        let p = if !end { on_char(t, h.lo()).to_i64() } else if h.hi() == 0 || (h.hi() == h.lo() && bol(t, h.hi())) { h.hi().to_i64() - 1 } else { prev(t, h.hi()).to_i64() }
+        if p > from { return (i, false) }
+    }
+    (0, true)
+}
+
+/// `*` and `#`: looks for the word at or after the cursor.
+fn Vim.search_word(mut v: Vim, t: str, back: bool, n: u64, whole: bool) -> Way {
+    let lo = v.cur
+    let end = line_hi(t, lo)
+    if keyword_at(t, lo) { while run_same(t, lo) { lo = prev(t, lo) } } else { while lo < end && !keyword_at(t, lo) { lo = next(t, lo) } }
+    let word = lo < end
+    if !word {
+        // With no word left on the line, it's whatever isn't a space.
+        lo = v.cur
+        while lo < end && blank_at(t, lo) { lo += 1 }
+        if lo >= end { return .Fail }
+        while run_same(t, lo) { lo = prev(t, lo) }
+    }
+    let hi = lo
+    let k = kind(t, lo, false)
+    while !eol(t, hi) && (if word { kind(t, hi, false) == k } else { !blank_at(t, hi) }) { hi = next(t, hi) }
+    let pat: str = if whole && word { "\\<" } else { "" }
+    let i = lo
+    while i < hi {
+        let d = std.text.decode_char(t, i)
+        if d.c == '\\' || d.c == '.' || d.c == '*' || d.c == '$' || d.c == '^' || d.c == '~' || d.c == '[' || d.c == ']' || d.c == '/' { pat.push("\\") }
+        pat.push(t[i..i + d.len])
+        i += d.len
+    }
+    if whole && word { pat.push("\\>") }
+    v.search = Search { text: pat, back, smart: false }
+    v.jump_from_here(t)
+    match v.look(t, lo, back, n) {
+        .To(g) => { let to = g; to.from = v.cur; to.jump = false; .To(to) }
+        .Say(text) => .Say(text.clone())
+        _ => .Fail
+    }
+}
+
+/// `*` and `#` in Visual mode: looks for the selected text, just as it is.
+fn Vim.search_selection(mut v: Vim, t: str, back: bool, n: u64) -> Way {
+    let a = v.selected(t, false)
+    let lo = if a.lines { line_lo(t, a.lo) } else { a.lo }
+    let hi = if a.lines { line_hi(t, a.hi) } else { a.hi }
+    let pat: str = "\\V"
+    let words = if hi > lo && t.byte(hi - 1) == '\n' { t[lo..hi - 1].clone() } else { t[lo..hi].clone() }
+    pat.push(words.replace("\\", "\\\\").replace("/", "\\/").replace("\n", "\\n"))
+    let ahead = v.cur > v.from
+    v.leave_visual(t)
+    v.mode = .Normal
+    v.cur = on_char(t, v.cur)
+    if words.is_empty() { return .Fail }
+    v.search = Search { text: pat, back }
+    // Going back from the end of the selection would find the selection itself.
+    v.look(t, v.cur, back, if back && ahead { n + 1 } else { n })
+}
+
+priv fn run_same(t: str, at: u64) -> bool { !bol(t, at) && kind_before(t, at) == kind(t, at, false) }
+
+/// Every match to highlight: for the last search, or the one being typed.
+pub fn Vim.hits(v: Vim, t: str) -> Vec<chum.edit.Span> {
+    let out: Vec<chum.edit.Span> = []
+    let s = v.showing()
+    if s.text.is_empty() { return out }
+    let .Some(p) = compile(s.text, s.smart, !s.smart) else { return out }
+    for h in p.all(t) { if h.hi() > h.lo() { out.push(chum.edit.Span { lo: h.lo(), hi: h.hi() }) } }
+    out
+}
+
+/// What `hits` would look for, for telling when it changes.
+pub fn Vim.sought(v: Vim) -> str { let s = v.showing(); if s.text.is_empty() { "" } else { "${s.text}${if s.smart { "" } else { " " }}" } }
+
+/// What's highlighted, or empty text for nothing.
+fn Vim.showing(v: Vim) -> Search {
+    if v.prompt_at() is .Some(i) {
+        if v.typed[i] == ':' { return if v.lit { v.search.clone() } else { Search {} } }
+        let typed: str = ""
+        for k in v.typed[i + 1..] { std.text.push_scalar(mut typed, k) }
+        let back = v.typed[i] == '?'
+        return Search { text: split_search(typed, if back { '?' } else { '/' }).0, back }
+    }
+    if v.lit { v.search.clone() } else { Search {} }
+}
+
+/// While a search is being typed, the match it would go to.
+pub fn Vim.preview(v: Vim, t: str) -> Option<chum.edit.Span> {
+    let i = v.prompt_at()?
+    if v.typed[i] == ':' { return .None }
+    let s = v.showing()
+    if s.text.is_empty() { return .None }
+    let hits = compile(s.text, true, false)?.all(t)
+    if hits.is_empty() { return .None }
+    let h = hits[step_hit(t, hits, v.cur.to_i64(), s.back, false).0]
+    .Some(chum.edit.Span { lo: h.lo(), hi: h.hi() })
+}

@@ -1,0 +1,334 @@
+/// Drives Vim's keys through the whole app offscreen.
+namespace chum.app
+
+const DAY: str = "# Saturday\n\nThe quick brown fox jumps over the lazy dog, and then it goes on for quite a while so that this paragraph has to wrap onto several rows of the page before it finally stops.\n\n## Morning\n\n- Buy coffee\n- [ ] Call the bank\n- **Pack** the bag\n\n## Evening\n\nDinner at eight. Bring wine."
+
+/// Opens the app on two notes with Vim's keys on. `mode` is 0 for the Markdown and 2 for the page.
+priv fn vim_rig(text: str, mode: u64, dir: str) -> Rig needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    chum.library.save(dir, std.path.join(dir, "old.md"), "# Other\n\nfirst\nsecond fox\nthird")?
+    std.time.sleep(std.time.millis(15))
+    chum.library.save(dir, std.path.join(dir, "a.md"), text)?
+    chum.settings.write("$dir/prefs.json", chum.settings.Settings { layout: chum.settings.LAYOUT, width: 640, height: 600, text_size: 16, focus: 0, spelling: false, mode, vim: true })?
+    rig(dir, "$dir/prefs.json")
+}
+
+/// Types Vim keys, with `<` for Escape and `^` before a letter for Control.
+priv fn keys(mut g: Rig, text: str) needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
+    let held = false
+    for c in text.chars() {
+        if held { key(g, c.to_i64(), 8); held = false } else if c == '^' { held = true } else if c == '<' { key(g, 27, 0) }
+        else if c == ' ' { key(g, 32, 0) } else if c == '\n' { key(g, 13, 0) } else { post(g, ui.engine.EV_TEXT, 0, 0, c.to_i64()) }
+    }
+    run_for(mut g, 60)
+}
+
+/// The words from the cursor on, up to `n` bytes of them.
+priv fn ahead(g: Rig, n: u64) -> str {
+    let t: view str = g.s.buf.text
+    t[g.s.vim.cur..t.floor_char_boundary(std.num.min(g.s.vim.cur + n, t.len()))].clone()
+}
+
+test "Vim keys move, jump and edit in the Markdown" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-vim")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let g = vim_rig(DAY, 0, tmp.path())?
+        // A note opens at its top, ready for commands.
+        assert g.s.vim_on && g.s.vim.mode is .Normal && g.s.vim.cur == 0 && g.s.block()
+        shot(g, "30-normal")
+        keys(mut g, "]]")
+        assert ahead(g, 10) == "## Morning"
+        keys(mut g, "2]]")
+        assert ahead(g, 10) == "## Evening"
+        keys(mut g, "^o")
+        assert ahead(g, 10) == "## Morning"
+        keys(mut g, "^o")
+        assert g.s.vim.cur == 0
+        key(g, 9, 0)
+        keys(mut g, "")
+        assert ahead(g, 10) == "## Morning"
+        // Plain j goes down a visible row, and a count goes by lines.
+        keys(mut g, "gg0jj")
+        assert ahead(g, 9) == "The quick"
+        keys(mut g, "j")
+        assert g.s.buf.text[..g.s.vim.cur].count("\n") == 2 && g.s.vim.cur > 40
+        keys(mut g, "gg04j")
+        assert ahead(g, 10) == "## Morning"
+        // A search shows its matches as it's typed, and only moves for good on Return.
+        keys(mut g, "gg0/fox")
+        assert g.s.vim.prompting() && g.s.vim.cur == 0 && g.s.laid.marks.len() == 1 && g.s.eye() > 0
+        shot(g, "31-search")
+        keys(mut g, "\n")
+        assert ahead(g, 9) == "fox jumps" && !g.s.vim.prompting()
+        // Edits are one undo step each, and Command-Z does the same as u.
+        keys(mut g, "ciwcat<")
+        assert g.s.buf.text.contains("brown cat jumps") && g.s.vim.mode is .Normal
+        keys(mut g, "w.")
+        assert g.s.buf.text.contains("brown cat cat over")
+        key(g, 'z', 1)
+        keys(mut g, "")
+        assert g.s.buf.text.contains("brown cat jumps over")
+        keys(mut g, "u")
+        assert g.s.buf.text == DAY
+        // Opening a line under a list item carries the list on.
+        keys(mut g, "/coffee\nomilk<")
+        assert g.s.buf.text.contains("- Buy coffee\n- milk\n- [ ] Call")
+        keys(mut g, "u:%s/the/THE/g\n")
+        assert g.s.buf.text.contains("Call THE bank") && g.s.buf.text.contains("over THE lazy")
+        keys(mut g, "u")
+        assert g.s.buf.text == DAY
+        // Visual mode selects, and Escape never puts the note away.
+        keys(mut g, "ggVjj")
+        assert g.s.vim.mode is .Lines && g.s.buf.selected().starts_with("# Saturday\n\nThe quick")
+        shot(g, "32-visual")
+        keys(mut g, "<<<")
+        assert g.s.vim.mode is .Normal && !g.s.buf.has_selection() && g.s.shown
+        // Typing in Insert mode autosaves like any other.
+        keys(mut g, "Goend<")
+        run_for(mut g, 700)
+        assert std.sys.Fs.read_text(g.s.path)?.ends_with("Bring wine.\nend")
+        g.r.close()
+    }
+}
+
+test "Vim keys work on the rendered page, and step over what it hides" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-vim-page")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let g = vim_rig(DAY, 2, tmp.path())?
+        assert g.s.mode is .Read && g.s.vim.mode is .Normal
+        // The cursor starts on the first word, not on the marks before it.
+        assert ahead(g, 8) == "Saturday"
+        shot(g, "33-page")
+        keys(mut g, "]]")
+        assert ahead(g, 7) == "Morning"
+        // Going down keeps the column it wanted, even past lines whose marks push it along.
+        keys(mut g, "jj")
+        assert ahead(g, 10) == "Buy coffee"
+        keys(mut g, "w")
+        assert ahead(g, 6) == "coffee"
+        keys(mut g, "w")
+        assert ahead(g, 8) == "Call the"
+        // Back over the hidden box and marker to the word before.
+        keys(mut g, "b")
+        assert ahead(g, 6) == "coffee"
+        // A blank line counts as a word, so it's two more to the heading.
+        keys(mut g, "bbb")
+        assert ahead(g, 7) == "Morning"
+        keys(mut g, "jjj0")
+        assert ahead(g, 4) == "Call"
+        // The page scrolls to where a jump lands.
+        keys(mut g, "G$")
+        assert ahead(g, 9) == "."
+        let spot = g.s.spot(g.s.vim.cur)
+        assert spot.y > BAR && spot.y + spot.h < g.s.view_h()
+        keys(mut g, "gg0")
+        assert ahead(g, 8) == "Saturday"
+        // Words typed from Normal mode go where the cursor was.
+        keys(mut g, "wAx y<")
+        assert g.s.buf.text.starts_with("# Saturday") && g.s.vim.mode is .Normal
+        keys(mut g, "u")
+        assert g.s.buf.text == DAY
+        keys(mut g, "/pack\nviw")
+        assert g.s.buf.selected() == "Pack" && g.s.vim.mode is .Visual
+        shot(g, "34-page-visual")
+        keys(mut g, "d")
+        assert g.s.buf.text.contains("- **** the bag")
+        keys(mut g, "u^d^u")
+        assert g.s.buf.text == DAY
+        keys(mut g, "gg0IOn <")
+        assert g.s.buf.text.starts_with("# On Saturday")
+        g.r.close()
+    }
+}
+
+test "Vim jumps go between notes, and each note keeps its place" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-vim-notes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let g = vim_rig(DAY, 0, tmp.path())?
+        keys(mut g, "/bank\nmB")
+        assert ahead(g, 4) == "bank"
+        // Choosing a note is a jump, and a search from the list lands on its match.
+        key(g, 'p', 1)
+        write(g, "Other")
+        run_for(mut g, 60)
+        key(g, 13, 0)
+        run_for(mut g, 80)
+        assert g.s.path.ends_with("old.md") && g.s.vim.mode is .Normal && ahead(g, 5) == "Other"
+        keys(mut g, "G")
+        assert g.s.buf.text[..g.s.vim.cur].ends_with("third"[..g.s.vim.cur - (g.s.buf.text.len() - 5)])
+        keys(mut g, "^o^o")
+        assert g.s.path.ends_with("a.md") && ahead(g, 4) == "bank"
+        key(g, 'i', 8)
+        keys(mut g, "")
+        assert g.s.path.ends_with("old.md")
+        // Control-^ swaps with the last note, and a capital mark works from anywhere.
+        keys(mut g, "^6")
+        assert g.s.path.ends_with("a.md")
+        keys(mut g, "^6")
+        assert g.s.path.ends_with("old.md")
+        keys(mut g, "`B")
+        assert g.s.path.ends_with("a.md") && ahead(g, 4) == "bank"
+        // A new note starts out ready to type in.
+        key(g, 'n', 1)
+        run_for(mut g, 60)
+        assert g.s.vim.mode is .Insert && !g.s.block()
+        keys(mut g, "# New\nhello<")
+        assert g.s.buf.text == "# New\nhello" && g.s.vim.mode is .Normal
+        // The setting is remembered, and turning it off gives every key back.
+        g.s.run(.Vim)
+        assert !g.s.vim_on
+        write(g, "jj")
+        run_for(mut g, 60)
+        assert g.s.buf.text.contains("jj")
+        let again = State { dir: g.s.dir.clone(), prefs: g.s.prefs.clone() }
+        again.recall()
+        assert !again.vim_on
+        g.r.close()
+    }
+}
+
+test "Vim scrolls by the page, and a mouse still selects" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-vim-scroll")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let text: str = ""
+        for i in 0..200u64 { if i > 0 { text.push("\n") }; text.push("line $i with words") }
+        for mode in [0u64, 2] {
+            let g = vim_rig(text, mode, tmp.path())?
+            g.s.max_h = 600.0
+            run_for(mut g, 60)
+            keys(mut g, "^d")
+            let first = g.s.vim.cur
+            let seen = if mode == 0 { g.s.scroll } else { g.s.read }
+            assert first > 50 && seen > 100.0
+            keys(mut g, "^u")
+            assert g.s.vim.cur < 20
+            keys(mut g, "^f^f")
+            assert g.s.vim.cur > first
+            // zt, zz and zb move the page and leave the cursor.
+            keys(mut g, "100Gzt")
+            let at = g.s.vim.cur
+            assert ahead(g, 7) == "line 99"
+            let a = g.s.spot(at).y
+            keys(mut g, "zz")
+            let b = g.s.spot(at).y
+            keys(mut g, "zb")
+            let c = g.s.spot(at).y
+            assert a < b && b < c && g.s.vim.cur == at
+            // H, M and L are on the page, in order.
+            keys(mut g, "zzH")
+            let h = g.s.spot(g.s.vim.cur)
+            keys(mut g, "L")
+            let l = g.s.spot(g.s.vim.cur)
+            assert h.y >= BAR - 4.0 && h.y < l.y && l.y + l.h <= g.s.view_h()
+            // Control-E takes the cursor along only when it has to.
+            keys(mut g, "100Gzt^e^e^e^e^e^e")
+            assert g.s.vim.cur > at && g.s.spot(g.s.vim.cur).y >= BAR
+            // Two clicks select a word, which Vim can then act on.
+            keys(mut g, "gg")
+            let r = g.s.spot(g.s.buf.text.find("with") ?? 0)
+            click(g, r.x.to_i64() + 4, (r.y + r.h / 2.0).to_i64())
+            click(g, r.x.to_i64() + 4, (r.y + r.h / 2.0).to_i64())
+            run_for(mut g, 60)
+            assert g.s.buf.selected() == "with" && g.s.vim.mode is .Visual
+            keys(mut g, "d")
+            assert g.s.buf.text.starts_with("line 0  words\n") && g.s.vim.mode is .Normal
+            keys(mut g, "u")
+            run_for(mut g, 500)
+            g.r.close()
+        }
+    }
+}
+
+test "Vim keys work in focus mode at a large size, which holds the line in one place" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-vim-focus")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let text: str = "# Long note\n"
+        for i in 0..60u64 { text.push("\nParagraph $i has a few words in it, enough to wrap when the letters are this big.\n") }
+        let dir = std.path.join(tmp.path(), "notes")
+        chum.library.save(dir, std.path.join(dir, "a.md"), text)?
+        chum.settings.write("$dir/prefs.json", chum.settings.Settings { layout: chum.settings.LAYOUT, width: 1200, height: 1068, text_size: 28, focus: 2, spelling: false, fit: true, floor: 1068, mode: 2, vim: true })?
+        let g = rig(dir, "$dir/prefs.json")
+        assert g.s.focus is .Paragraph && g.s.mode is .Read && g.s.vim.mode is .Normal
+        run_for(mut g, 200)
+        // Wherever a command goes, its row ends up at the same height.
+        let held = g.s.view_h() * 0.45
+        for typed in ["6j", "^d", "G", "^u", "gg", "/Paragraph 30\n", "n", "zt", "^e^e", "}", "V", "j", "<", "50%"] {
+            keys(mut g, typed)
+            let at = g.s.spot(g.s.vim.cur)
+            assert std.f32.abs(at.y + at.h / 2.0 - held) < at.h
+        }
+        shot(g, "35-focus")
+        keys(mut g, "gg0^d")
+        let near = g.s.vim.cur
+        assert near > 100
+        keys(mut g, "^e")
+        assert g.s.vim.cur > near
+        g.r.close()
+    }
+}
+
+test "attachments are one stop for Vim, and only whole lines take them out" {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-vim-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let text = "before it\n[Trip plan.pdf](Attachments/Trip-plan.pdf)\nafter it"
+        for mode in [0u64, 2] {
+            let g = vim_rig(text, mode, tmp.path())?
+            keys(mut g, "j")
+            assert ahead(g, 6) == "[Trip "
+            // Words go past the whole file, either way.
+            keys(mut g, "k0www")
+            assert ahead(g, 5) == "after"
+            keys(mut g, "b")
+            assert g.s.buf.text[..g.s.vim.cur].count("\n") == 1
+            for typed in ["x", "dw", "rz", "~", "cwx<", "dl", "lll"] {
+                keys(mut g, "gg0j")
+                keys(mut g, typed)
+                keys(mut g, "<")
+                assert g.s.buf.text == text && ahead(g, 6) == "[Trip "
+            }
+            keys(mut g, "D")
+            assert g.s.buf.text == "before it\n\nafter it"
+            keys(mut g, "u")
+            keys(mut g, "gg0jdd")
+            assert g.s.buf.text == "before it\nafter it"
+            keys(mut g, "u")
+            assert g.s.buf.text == text
+            keys(mut g, "ggjoand<")
+            assert g.s.buf.text == "before it\n[Trip plan.pdf](Attachments/Trip-plan.pdf)\nand\nafter it"
+            keys(mut g, "u")
+            run_for(mut g, 500)
+            g.r.close()
+        }
+    }
+}
+
+test "no keys can break the window, on either page" (seed: u64) {
+    provide { std.sys.Host, ui.WindowHost, chum.Mac } {
+        let tmp = std.r#test.TempDir.with_prefix("chum-vim-any")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = std.rand.seeded(seed)
+        let text = "# Title\n\n[a.pdf](Attachments/a.pdf)\n- one **two** three\n- [ ] four\n\n| A | B |\n| - | - |\n| c | d |\n\n```\ncode here\n```\n> quoted words\n\n---\n日本 café 👩‍👧\n1. last"
+        let g = vim_rig(text, r.below(3), tmp.path())?
+        let runs = ["dd", "yyp", "ggVG", "ciw", "o- ", "\n", "/o\n", "n", "u", "^r", "^d", "^u", "^e", "^y", "^f", "^b", "zt", "zz", "zb", "H", "M", "L", "gj", "gk", "g0", "g$", "gm", "vip", "J", "p", "]]", "[[", ".", "<", "<", "<", "R", ":%s/e/x/g\n", "]s", "z=", "^o", "^i", "^w", "gv", "{", "}"]
+        for _ in 0..60 {
+            let typed: str = ""
+            for _ in 0..r.below(5) + 1 {
+                if r.below(3) > 0 { typed.push(runs[r.below(runs.len())]) } else {
+                    // Not Z or :, which could put the window away.
+                    let c = (r.below(94) + 33).to_u32()
+                    if c != 'Z' && c != ':' && c != '^' && c != '<' { std.text.push_scalar(mut typed, c) }
+                }
+            }
+            if g.s.vim.prompting() && !typed.contains("<") { typed = "<$typed" }
+            keys(mut g, typed)
+            assert g.s.shown && g.s.vim.cur <= g.s.buf.text.len() && g.s.buf.text.is_char_boundary(g.s.vim.cur)
+            assert g.s.buf.at <= g.s.buf.text.len() && g.s.buf.text.is_char_boundary(g.s.buf.at)
+        }
+        g.r.close()
+    }
+}

@@ -1,0 +1,367 @@
+/// Connects Vim to the window: which keys it gets, and what it asks the page to do.
+namespace chum.app
+
+/// The most times to press a word motion again to get past Markdown that isn't on the page.
+priv const PAST: u64 = 40
+
+/// Whether Vim has the keyboard for more than typing, so the cursor is a block.
+fn State.block(s: State) -> bool { s.vim_on && s.vim.commands() }
+
+/// Where the cursor is, which in a selection isn't always the caret's end of it.
+fn State.eye(s: State) -> u64 { if s.vim_on { s.peek ?? s.vim.cur } else { s.buf.at } }
+
+/// The key as Vim knows it, or none for one that keeps its Mac meaning.
+fn State.vim_key(s: State, key: ui.KeyIn, m: ui.Mods) -> Option<u32> {
+    if !s.vim_on || m.cmd { return .None }
+    let typing = !s.vim.commands()
+    // A chosen file still opens with Space and Return.
+    if s.selected_card() is .Some(_) && key is .Space | .Enter { return .None }
+    match key {
+        .Escape => .Some(chum.vim.ESC)
+        .Char { ch } if m.ctrl && !m.opt => {
+            if ch == '[' { return .Some(chum.vim.ESC) }
+            if ch == '6' || ch == '^' { return .Some(30) }
+            if ch >= 'a' && ch <= 'z' { .Some(ch - 96) } else { .None }
+        }
+        .Enter if !m.opt => .Some(chum.vim.ENTER)
+        .Backspace if !m.opt => .Some(chum.vim.RUB)
+        .Space if !m.ctrl => .Some(' ')
+        .Tab => .Some(9)
+        .Left if !typing && !m.shift && !m.opt => .Some('h')
+        .Right if !typing && !m.shift && !m.opt => .Some('l')
+        .Up if !typing && !m.shift && !m.opt => .Some('k')
+        .Down if !typing && !m.shift && !m.opt => .Some('j')
+        .Delete if !typing => .Some('x')
+        .PageUp if !typing => .Some(2)
+        .PageDown if !typing => .Some(6)
+        _ => .None
+    }
+}
+
+/// Turns Vim's keys on or off.
+fn State.set_vim(mut s: State, on: bool) {
+    s.vim_on = on
+    s.peek = .None
+    if !on { s.vim.reset(mut s.buf); s.buf.watched = false; return }
+    s.vim.rows = true
+    s.vim.lists = true
+    s.vim.opened(mut s.buf, s.path, s.buf.text.clone(), false)
+}
+
+/// Starts typing straight away, as a new note should.
+fn State.begin_typing(mut s: State) { if s.vim_on { s.vim.start_insert(mut s.buf) } }
+
+/// Gives Vim a key, and does what it asks for until it's finished.
+fn State.press(mut s: State, k: u32) needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
+    if k == chum.vim.ESC {
+        // Escape never puts the note away here, because it's pressed all the time.
+        if !(s.panel is .None) { s.close_panel() }
+        if s.vim.mode is .Normal && s.vim.typed.is_empty() { s.needle = "" }
+    }
+    let rev = s.buf.rev
+    let from = s.vim.cur
+    let file = s.on_file(from)
+    let files = s.laid.page.files.len()
+    let lines = s.laid.page.paras.len()
+    let idle = s.vim.typed.is_empty()
+    s.kept_view = false
+    s.hand(k)
+    // Words that only shape a line aren't on the page, so a motion that lands on one goes again.
+    if idle && s.vim.typed.is_empty() && s.buf.rev == rev && (k == 'w' || k == 'W' || k == 'e' || k == 'E' || k == 'b' || k == 'B') {
+        for _ in 0..PAST {
+            let at = s.vim.cur
+            if at == from || !s.unseen(at, k) { break }
+            s.hand(k)
+            if s.vim.cur == at { break }
+        }
+    }
+    s.lay()
+    let line = chum.edit.line_at(s.buf.text, std.num.min(from, s.buf.text.len()))
+    if file && s.laid.page.files.len() < files && s.laid.page.paras.len() == lines && line.lo < line.hi {
+        // Part of an attachment's link is no use to anyone, and it isn't on the page to be seen.
+        s.vim.reset(mut s.buf)
+        let _ = s.buf.step_group(true)
+        s.tell("Use dd to take a file out")
+    }
+    if s.vim.mode is .Normal && s.vim.typed.is_empty() && s.on_file(s.vim.cur) {
+        // An attachment is one stop, at its start.
+        s.vim.moved(mut s.buf, chum.edit.line_at(s.buf.text, s.vim.cur).lo)
+    }
+    s.peek = if s.vim.prompting() { if s.vim.preview(s.buf.text) is .Some(m) { .Some(m.lo) } else { .None } } else { .None }
+    if s.buf.rev != rev { s.touched() }
+    if !s.kept_view { s.reveal(true) }
+}
+
+/// Gives Vim one key and answers what it asks.
+priv fn State.hand(mut s: State, k: u32) needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
+    let aimed = false
+    s.vim.key(k)
+    loop {
+        let ask = s.vim.step(mut s.buf)
+        if ask is .None { break }
+        s.lay()
+        s.typeset()
+        if ask is .Rows { .. } { aimed = true }
+        s.answer(ask)
+    }
+    // Moving any other way lets go of the column that `gj` and `gk` keep to.
+    if !aimed { s.aim = .None }
+}
+
+/// Whether the place is in Markdown the page doesn't show: a line's opening marks on the rendered
+/// page, or an attachment's link.
+fn State.unseen(mut s: State, at: u64, k: u32) -> bool needs { ui.WindowHost } {
+    s.lay()
+    let p = s.laid.page
+    let r = p.rows[p.row_at(at)]
+    let para = p.paras[r.para]
+    if para.block is .Attachment { return at > para.start }
+    if !s.rendered() { return false }
+    s.typeset()
+    let sheet = s.leaf.sheet
+    let words = sheet.words_at(sheet.line_at(at))
+    // `w` lands on a line's marks and gets pushed to its first word, which is where it was going.
+    at < words && !((k == 'w' || k == 'W') && at == para.start)
+}
+
+/// Whether the line at `at` is an attachment.
+priv fn State.on_file(s: State, at: u64) -> bool {
+    if s.laid.page.files.is_empty() || s.laid.rev != s.buf.rev { return false }
+    let p = s.laid.page
+    p.paras[p.rows[p.row_at(at)].para].block is .Attachment
+}
+
+/// Keeps Vim's cursor in step after anything else moved the caret or changed the note.
+fn State.settle(mut s: State) {
+    if !s.vim_on { return }
+    s.vim.adopt(mut s.buf)
+    if !(s.vim.mode is .Normal) || s.buf.has_selection() { return }
+    let at = s.vim.cur
+    // Normal mode stands on a character, unless the line has none on the page.
+    let words = if s.rendered() && s.leaf.rev == s.buf.rev { s.leaf.sheet.words_at(s.leaf.sheet.line_at(at)) } else { 0 }
+    if at != words { s.vim.moved(mut s.buf, at) }
+}
+
+/// Does what Vim asked for.
+priv fn State.answer(mut s: State, ask: chum.vim.Ask) needs { ui.WindowHost, chum.Mac, std.sys.Fs, std.sys.Clock } {
+    match ask {
+        .None => ()
+        .Type { ch } => s.buf.write(s.laid.page, std.text.from_scalar(ch), true)
+        .Return => if s.rendered() { s.newline_leaf() } else { s.buf.newline() }
+        .Rub => if s.rendered() { s.delete_leaf(.Left) } else { s.buf.delete(s.laid.page, .Left) }
+        .Rows { n, up } => { let at = s.rows_away(s.vim.cur, n, up); s.vim.arrive(mut s.buf, at) }
+        .Edge { key } => { let at = s.row_edge(s.vim.cur, key); s.vim.arrive(mut s.buf, at) }
+        .Sight { key, n } => { let at = s.in_sight(key, n); s.vim.arrive(mut s.buf, at) }
+        .Scroll { key, n } => s.scroll_by_key(key, n)
+        .Put { key } => s.put_line(key)
+        .Visit { note } => {
+            if !(std.sys.Fs.exists(note) ?? false) { s.vim.reset(mut s.buf); s.tell("That note is gone"); return }
+            s.needle = ""
+            s.staying = true
+            s.open_note(note)
+            s.staying = false
+            s.vim.landed(mut s.buf)
+        }
+        .Follow => {
+            let at = s.vim.cur
+            if s.on_file(at) {
+                // On an attachment, this shows the file.
+                s.buf.select_file(s.laid.page, s.laid.page.row_at(at))
+                s.file_command(1)
+                s.buf.place(at, false)
+            } else if !s.open_link_at(at) && !s.open_address_at(at) { s.tell("No link here") }
+        }
+        .Browse => s.open_panel(.Notes)
+        .Save => { s.save(); if s.error.is_empty() { s.tell("Saved") } }
+        .Hide => s.put_away()
+        .Typo { back } => {
+            let at = s.vim.cur
+            let best: Option<u64> = .None
+            for t in s.typos {
+                // The nearest one that way, going round at the end.
+                let ahead = if back { t.lo < at } else { t.lo > at }
+                let better = if best is .Some(b) {
+                    let was = if back { b < at } else { b > at }
+                    if ahead != was { ahead } else if back { t.lo > b } else { t.lo < b }
+                } else { true }
+                if better { best = .Some(t.lo) }
+            }
+            let .Some(to) = best else { s.tell(if s.spelling { "No misspellings" } else { "Spelling is off" }); return }
+            s.vim.jump_from_here(s.buf.text)
+            s.vim.moved(mut s.buf, to)
+        }
+        .Fixes => {
+            let .Some(t) = s.typo_at(s.vim.cur) else { s.tell("Nothing to fix here"); return }
+            s.buf.select(t)
+            let spot = s.spot(t.lo)
+            s.open_menu(spot.x, spot.y + spot.h)
+            s.buf.place(t.lo, false)
+        }
+        .Learn => {
+            let .Some(t) = s.typo_at(s.vim.cur) else { s.tell("Nothing to learn here"); return }
+            let at = s.vim.cur
+            s.buf.select(t)
+            choose(mut s, MENU_LEARN, "")
+            s.buf.place(at, false)
+        }
+        .Copy { text } => { let _ = ui.engine.host_clipboard_write(s.host, text) }
+        .Paste => { let text = ui.engine.host_clipboard_read(s.host) ?? ""; s.vim.heard(mut s.buf, chum.edit.plain(text)) }
+        .Tell { text } => s.tell(text)
+    }
+}
+
+/// Opens a web address that stands by itself, and says whether there was one.
+priv fn State.open_address_at(mut s: State, at: u64) -> bool needs { ui.WindowHost, chum.Mac } {
+    let line = chum.edit.line_at(s.buf.text, at)
+    let lo = at
+    let hi = at
+    while lo > line.lo && s.buf.text.byte(lo - 1) > ' ' { lo -= 1 }
+    while hi < line.hi && s.buf.text.byte(hi) > ' ' { hi += 1 }
+    let word = s.buf.text[lo..hi].clone()
+    if !word.starts_with("http://") && !word.starts_with("https://") { return false }
+    if chum.Mac.open_link(word) == 0 { s.tell("Can’t open that link") }
+    true
+}
+
+/// The misspelling at a place.
+priv fn State.typo_at(s: State, at: u64) -> Option<chum.edit.Span> {
+    for t in s.typos { if t.lo <= at && at < t.hi { return .Some(t) } }
+    .None
+}
+
+// Rows on the screen
+
+/// The place `n` visible rows from `at`, in the column that these moves keep to.
+priv fn State.rows_away(mut s: State, at: u64, n: u64, up: bool) -> u64 {
+    let far = s.vim.want == .Some(chum.vim.FAR)
+    if s.rendered() {
+        let k = s.leaf.sheet
+        let r = s.leaf.rows
+        let row = r.row_at(k, at)
+        let x = if far { 1.0e6 } else { s.aim ?? r.x_at(k, row, at) }
+        let to = row
+        for _ in 0..n { to = r.beside(to, up) }
+        s.aim = .Some(x)
+        if to == row { return at }
+        let q = r.rows[to]
+        return if k.lines[q.line].plan.kind is .Cells { r.hit(k, x, q.y + q.h / 2.0) } else { r.at_x(k, to, x) }
+    }
+    let p = s.laid.page
+    let row = p.row_at(at)
+    let x = if far { 1.0e6 } else { s.aim ?? p.x_at(s.buf.text, row, at).to_f32() }
+    let to = if up { row.saturating_sub(n) } else { std.num.min(row + n, p.rows.len() - 1) }
+    s.aim = .Some(x)
+    if to == row { at } else { p.hit(s.buf.text, to, x) }
+}
+
+/// The start (`0`), first word (`^`), middle (`m`) or end (`$`) of the visible row at `at`.
+priv fn State.row_edge(s: State, at: u64, key: u32) -> u64 {
+    let leaf = s.rendered()
+    let k = s.leaf.sheet
+    let r = s.leaf.rows
+    let p = s.laid.page
+    let row = if leaf { r.row_at(k, at) } else { p.row_at(at) }
+    let lo = if leaf { std.num.max(r.rows[row].lo, k.words_at(r.rows[row].line)) } else { p.rows[row].start }
+    let hi = if leaf { r.row_end(k, row) } else { p.row_end(s.buf.text, row) }
+    if key == '$' { return hi }
+    if key == 'm' {
+        return if leaf { r.at_x(k, row, (r.x_at(k, row, lo) + r.x_at(k, row, hi)) / 2.0) }
+            else { p.hit(s.buf.text, row, (p.x_at(s.buf.text, row, lo) + p.x_at(s.buf.text, row, hi)).to_f32() / 2.0) }
+    }
+    let i = lo
+    if key == '^' { while i < hi && (s.buf.text.byte(i) == ' ' || s.buf.text.byte(i) == '\t') { i += 1 } }
+    i
+}
+
+/// Where the top and bottom of the page are in the note, in points from its first line.
+priv fn State.sights(s: State) -> (f32, f32) {
+    let top = (if s.rendered() { s.read } else { s.scroll }) + BAR - TOP
+    (top, top + s.view_h() - BAR - FOOT)
+}
+
+/// The place in the note at height `y`, near column `x` of the page.
+priv fn State.place_at(s: State, x: f32, y: f32) -> u64 {
+    let at = std.f32.max(0.0, y)
+    if s.rendered() { return s.leaf.rows.hit(s.leaf.sheet, x, std.f32.min(at, std.f32.max(0.0, s.leaf.rows.tall - 1.0))) }
+    let p = s.laid.page
+    let row = std.num.min(row_for(s.laid.cards, s.metrics().line, at), p.rows.len() - 1)
+    p.hit(s.buf.text, row, x)
+}
+
+/// The line that `H`, `M` or `L` goes to.
+priv fn State.in_sight(s: State, key: u32, n: u64) -> u64 {
+    let (top, bottom) = s.sights()
+    let line = std.f32.round(s.size * 1.65)
+    // A row that's half hidden doesn't count.
+    let at = s.place_at(0.0, if key == 'H' { top + line * 0.6 } else if key == 'L' { bottom - line * 0.6 } else { (top + bottom) / 2.0 })
+    let lo = chum.edit.line_at(s.buf.text, at).lo
+    for _ in 1..n {
+        if key == 'H' { let hi = chum.edit.line_at(s.buf.text, lo).hi; if hi < s.buf.text.len() { lo = hi + 1 } }
+        if key == 'L' && lo > 0 { lo = chum.edit.line_at(s.buf.text, lo - 1).lo }
+    }
+    lo
+}
+
+/// Control-E, Y, D, U, F and B. The cursor stays where it is on the page if it can.
+priv fn State.scroll_by_key(mut s: State, key: u32, n: u64) needs { ui.WindowHost } {
+    let line = std.f32.round(s.size * 1.65)
+    let (top, bottom) = s.sights()
+    let up = key == 25 || key == 21 || key == 2
+    let step = if key == 5 || key == 25 { line * std.num.max(n, 1).to_f32() }
+        else if key == 4 || key == 21 { if n > 0 { line * n.to_f32() } else { std.f32.round((bottom - top) / 2.0) } }
+        else { std.f32.max(line, bottom - top - line * 2.0) * std.num.max(n, 1).to_f32() }
+    let dy = if up { 0.0 - step } else { step }
+    let here = s.spot(s.vim.cur)
+    let y = here.y + here.h / 2.0 - TOP + (if s.rendered() { s.read } else { s.scroll })
+    let x = s.column_x(s.vim.cur)
+    if s.focus is .Off {
+        s.glide = true
+        if s.rendered() { s.read_to(s.read + dy) } else {
+            let (lo, hi) = s.limits(s.metrics(), s.laid.page.rows.len())
+            s.scroll = std.f32.round(std.f32.max(lo, std.f32.min(hi, s.scroll + dy)))
+        }
+    }
+    let (seen, end) = s.sights()
+    // Line by line, the cursor only moves when it would leave the page. Otherwise it goes along.
+    let to = if key == 5 || key == 25 { if s.focus is .Off { std.f32.max(seen + line * 1.5, std.f32.min(end - line * 1.5, y)) } else { y + dy } } else { y + dy }
+    if to != y {
+        let at = s.place_at(x, to)
+        s.vim.moved(mut s.buf, at)
+        s.aim = .Some(x)
+    }
+    s.kept_view = (key == 5 || key == 25) && s.focus is .Off
+}
+
+/// How far across its row a place is, as the page measures it.
+priv fn State.column_x(s: State, at: u64) -> f32 {
+    if s.rendered() { return s.aim ?? s.leaf.rows.x_at(s.leaf.sheet, s.leaf.rows.row_at(s.leaf.sheet, at), at) }
+    s.aim ?? s.laid.page.x_at(s.buf.text, s.laid.page.row_at(at), at).to_f32()
+}
+
+/// `zt`, `zz` and `zb`. Focus mode already holds the line in one place.
+priv fn State.put_line(mut s: State, key: u32) needs { ui.WindowHost } {
+    if !(s.focus is .Off) { return }
+    let here = s.spot(s.vim.cur)
+    let leaf = s.rendered()
+    let y = here.y + (if leaf { s.read } else { s.scroll })
+    let line = std.f32.round(s.size * 1.65)
+    let to = if key == 't' { y - BAR - line } else if key == 'b' { y + here.h + line + FOOT - s.view_h() } else { y + here.h / 2.0 - (s.view_h() + BAR - FOOT) / 2.0 }
+    s.glide = true
+    if leaf { s.read_to(to) } else {
+        let (lo, hi) = s.limits(s.metrics(), s.laid.page.rows.len())
+        s.scroll = std.f32.round(std.f32.max(lo, std.f32.min(hi, to)))
+    }
+    s.kept_view = true
+}
+
+// What shows
+
+/// The mode, and any part of a command typed so far.
+fn State.mode_label(s: State) -> str {
+    let name = match s.vim.mode { .Normal => "Normal", .Insert => "Insert", .Replace => "Replace", .Visual => "Visual", .Lines => "Visual Line" }
+    let out: str = ""
+    if s.vim.recording != 0 { out.push("Recording @"); std.text.push_scalar(mut out, s.vim.recording); out.push("   ") }
+    if !s.vim.prompting() && s.vim.commands() && !s.vim.typed.is_empty() { out.push("${s.vim.pending()}   ") }
+    out.push(name)
+    out
+}

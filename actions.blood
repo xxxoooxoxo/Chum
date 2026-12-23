@@ -39,6 +39,7 @@ priv fn actions(s: State) -> Vec<Action> {
         Action { name: "Fit Window to Note", keys: "", cmd: .Fit, on: .Some(s.hugs()) }
         Action { name: "Check Spelling", keys: "", cmd: .Spelling, on: .Some(s.spelling) }
         Action { name: "Double-Tap Shift to Swab and Show", keys: "", cmd: .Gestures, on: .Some(s.gestures) }
+        Action { name: "Vim Keys", keys: "", cmd: .Vim, on: .Some(s.vim_on) }
         Action { name: "Next Misspelling", keys: "⌘;", cmd: .NextTypo }
         Action { name: "Heading 1", keys: "⌥⌘1", cmd: .Shape { to: .Heading { level: 1 } } }
         Action { name: "Heading 2", keys: "⌥⌘2", cmd: .Shape { to: .Heading { level: 2 } } }

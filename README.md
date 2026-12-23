@@ -36,6 +36,30 @@ Press **⌘R** to see the note rendered, and **⌘R** again to go back to the Ma
 
 Chum remembers the view and the theme.
 
+## Vim keys
+
+To turn Vim keys on or off, press **⌘K** and choose **Vim Keys**. They start off. They work in the Markdown, on the rendered page and in focus mode, and Chum remembers the setting.
+
+The cursor is a block in Normal mode and a bar in Insert mode. The footer names the mode. Your ⌘ shortcuts keep working in every mode.
+
+- **Moving.** `h j k l`, `w b e ge` and their capitals, `0 ^ $ g_`, `f F t T ; ,`, `{ } ( ) %`, `gg G`, `H M L` and counts all work. `]]` and `[[` go to the next and last heading.
+- **Jumping.** `/ ? n N * #` search with Vim patterns, and matches light up as you type. `⌃O` and `⌃I` go back and forward through your jumps, including jumps to other notes. `⌃6` goes to the last note. `m` sets a mark, and marks `A` to `Z` work from any note. `g;` goes to your last change.
+- **Scrolling.** `⌃D ⌃U ⌃F ⌃B ⌃E ⌃Y` and `zt zz zb`.
+- **Editing.** Operators, text objects, Visual and Visual Line modes, registers, macros, `.`, `u` and `⌃R` work. So do `:s`, `:g` with `d` or `s`, `:d`, `:m`, `:t`, `:normal`, `:noh`, `:w` and `:q`.
+- **Links and spelling.** `gx` opens the link under the cursor. `]s` goes to the next misspelling, and `z=` offers fixes.
+
+Some keys do something different from plain Vim, to suit notes:
+
+- `j` and `k` without a count move by visible row. With a count, they move by line.
+- Searches ignore case unless the pattern has a capital letter.
+- Yanked text stays in Vim's registers. Use `"+y` and `"+p`, or ⌘C and ⌘V, for the Mac clipboard.
+- `o` under a list item starts the next item.
+- Escape never hides Chum. Use `:q`, `ZZ` or ⌃⌥J.
+- A new note opens in Insert mode. Other notes open in Normal mode, where you left them.
+- An attachment is one stop for the cursor, and `dd` takes it out.
+
+Chum does not have Visual Block mode, folds, windows, `gq`, `=` or `it`.
+
 ## Notes sidebar
 
 Press **⌃⌘S**, or click the sidebar button in the footer, to list your notes beside the open one. Click a note to open it.
@@ -93,6 +117,13 @@ blood check
 blood lint
 ```
 
+`tests/vim_cases.txt` holds 7,698 short Vim sessions and what Neovim 0.12.7 did with each one. `blood test` replays them through Chum. To compare Chum with your own copy of Neovim, run `tests/vim.py`. It can try every motion on every text of up to five characters, or any number of random sessions.
+
+```sh
+python3 tests/vim.py small 5
+python3 tests/vim.py random 200000 7
+```
+
 `tests/drive.swift` exercises the live app. It uses real mouse and keyboard input and temporarily replaces the clipboard. Use a separate idle test Mac with permission to post input. The driver checks the app PID, executable location, foreground application, mouse target and test-note marker.
 
 Run it from a fresh `/tmp/chum-check.XXXXXXXX` directory containing a copy of `Chum.app` and `drive.swift`. Give the test process its own home and preferences directory, in a folder named `home` beside the app. Point `CHUM_DIR` at a subdirectory named `notes-package` with a single `a.md` containing `# Quick trip` and a trailing newline. The driver creates its own fixtures. With the test app in front, run `CHUM_REMOTE_TEST=1 swift drive.swift "$pid" notes-package "$phase"` for each phase in order.
@@ -100,7 +131,7 @@ Run it from a fresh `/tmp/chum-check.XXXXXXXX` directory containing a copy of `C
 1. `views`, `basic`, `picker`, `drag`, `rawdrag`, `menu`, `imports`, `formats`, `copy`, `quit`
 2. Relaunch the same copy with the same test directory and the new PID, then run `reopen` and `quit`.
 
-Run `resizing` by itself from a fresh directory, because it changes the note. It drags the window edge and sizes the window from outside. Run `edges` the same way. It checks the window while each edge is still held.
+Run `resizing` by itself from a fresh directory, because it changes the note. It drags the window edge and sizes the window from outside. Run `edges` the same way. It checks the window while each edge is still held. Run `vim` by itself from a fresh directory too. It turns Vim keys on and types with the real keyboard.
 
 For the portability checks, start with a fresh `notes-portable` directory containing the same test marker. Put a sample PNG in `fixtures/Screen Shot 14.51.png`. Run `portable` and `quit`, then move `notes-portable` to `notes-moved folder` and move `fixtures` out of the way. Relaunch with `CHUM_DIR` set to the new location and run `moved` and `quit` with the new PID. This checks that both notes still preview files after the original paths stop existing.
 

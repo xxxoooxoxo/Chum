@@ -259,6 +259,7 @@ fn State.collect(mut s: State, kind: u32) -> bool needs { ui.WindowHost, chum.Ma
 /// If Find lands inside a file's folded Markdown, select the file as a
 /// whole. Otherwise typing over a match could silently damage its path.
 fn State.select_match(mut s: State, m: chum.edit.Span) {
+    if s.vim_on { s.vim.jump_from_here(s.buf.text); s.vim.moved(mut s.buf, m.lo); return }
     if s.laid.page.files.is_empty() { s.buf.select(m); return }
     let a = s.laid.page.rows[s.laid.page.row_at(m.lo)]
     let b = s.laid.page.rows[s.laid.page.row_at(m.hi)]

@@ -1,0 +1,899 @@
+/// Where Vim's motions and text objects go. These follow Neovim's own steps, so the odd cases come
+/// out the same. A place is a byte offset, and a line's end is the place of its line break.
+namespace chum.vim
+
+/// How many columns a tab counts for when moving up and down.
+priv const TABSTOP: u64 = 4
+/// The column that means the end of every line, after `$`.
+pub const FAR: u64 = 0xffff_ffff
+
+/// Where a motion or text object leads. `from` only differs from the cursor for text objects.
+@derive(Copy, Eq, Show)
+priv struct Goal {
+    from: u64
+    at: u64
+    /// Whether it takes whole lines, and if not, whether it takes the character at the far end.
+    lines: bool = false
+    incl: bool = false
+    /// The column to keep to from here, or none to go by where the cursor lands.
+    want: Option<u64> = .None
+    /// Whether to remember where it left from for Control-O.
+    jump: bool = false
+    /// Whether deleting over it always fills the numbered registers.
+    big: bool = false
+    /// Whether an end at the start of a line stays there.
+    fixed: bool = false
+    /// Whether it ran out of words on the way. Vim keeps the ground it covered, but counts it as a
+    /// failure, which drops any operator and stops a macro.
+    short: bool = false
+    /// Whether a selection it adds to stays charwise or linewise, as it was.
+    keep: bool = false
+}
+
+// Places
+
+priv fn eol(t: str, at: u64) -> bool { at >= t.len() || t.byte(at) == '\n' }
+
+/// Whether `at` is the first place on its line.
+priv fn bol(t: str, at: u64) -> bool { at == 0 || t.byte(at - 1) == '\n' }
+
+priv fn line_lo(t: str, at: u64) -> u64 {
+    let lo = std.num.min(at, t.len())
+    while lo > 0 && t.byte(lo - 1) != '\n' { lo -= 1 }
+    lo
+}
+
+priv fn line_hi(t: str, at: u64) -> u64 { t.find_from("\n", at) ?? t.len() }
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn blank_at(t: str, at: u64) -> bool { at < t.len() && is_blank(t.byte(at)) }
+
+priv fn byte_is(t: str, at: u64, b: u8) -> bool { at < t.len() && t.byte(at) == b }
+
+/// Whether the line at `at` is empty, or holds only spaces and tabs.
+priv fn line_empty(t: str, at: u64) -> bool { bol(t, at) && eol(t, at) }
+
+priv fn line_white(t: str, at: u64) -> bool {
+    let i = line_lo(t, at)
+    while blank_at(t, i) { i += 1 }
+    eol(t, i)
+}
+
+/// The number of lines before the one at `at`.
+priv fn line_no(t: str, at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(at, t.len()) { if t.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+/// The last line's number.
+priv fn last_line(t: str) -> u64 { line_no(t, t.len()) }
+
+/// Where line `n` starts, or the last line if there aren't that many.
+priv fn line_start(t: str, n: u64) -> u64 {
+    let lo: u64 = 0
+    for _ in 0..n {
+        let hi = line_hi(t, lo)
+        if hi >= t.len() { return lo }
+        lo = hi + 1
+    }
+    lo
+}
+
+/// The first character on a line that isn't a space or tab, or the line's end.
+priv fn indent_end(t: str, at: u64) -> u64 {
+    let i = line_lo(t, at)
+    while blank_at(t, i) { i += 1 }
+    i
+}
+
+/// Where `^` goes: like `indent_end`, but on a character if the line has any.
+priv fn first_word(t: str, at: u64) -> u64 { on_char(t, indent_end(t, at)) }
+
+/// The nearest place Normal mode can stand: on a character, unless the line is empty.
+priv fn on_char(t: str, at: u64) -> u64 { if eol(t, at) && !bol(t, at) { prev(t, at) } else { at } }
+
+/// Whether only spaces come before `at` on its line.
+priv fn in_indent(t: str, at: u64) -> bool { at <= indent_end(t, at) }
+
+priv fn next(t: str, at: u64) -> u64 { chum.grid.next(t, at).end }
+
+priv fn prev(t: str, at: u64) -> u64 { chum.grid.prev(t, t.floor_char_boundary(std.num.min(at, t.len()))) }
+
+// These step through the note one place at a time. They return 0 for the next character, 1 for a
+// new line, 2 for a line's end, and -1 when there's nowhere left to go.
+
+priv fn inc(t: str, mut at: u64) -> i64 {
+    if eol(t, at) {
+        if at >= t.len() { return -1 }
+        at += 1
+        return 1
+    }
+    at = next(t, at)
+    if eol(t, at) { 2 } else { 0 }
+}
+
+priv fn dec(t: str, mut at: u64) -> i64 {
+    if at == 0 { return -1 }
+    if t.byte(at - 1) == '\n' { at -= 1; return 1 }
+    at = prev(t, at)
+    0
+}
+
+/// Like `inc` and `dec`, but they never stop at the end of a line that has words.
+priv fn incl(t: str, mut at: u64) -> i64 {
+    let r = inc(t, mut at)
+    if r >= 1 && !bol(t, at) { inc(t, mut at) } else { r }
+}
+
+priv fn decl(t: str, mut at: u64) -> i64 {
+    let r = dec(t, mut at)
+    if r == 1 && !bol(t, at) { dec(t, mut at) } else { r }
+}
+
+// Columns
+
+/// How many columns the character at `at` takes up, starting from column `x`.
+priv fn cells(t: str, at: u64, x: u64) -> u64 {
+    let b = t.byte(at)
+    if b == '\t' { return TABSTOP - x % TABSTOP }
+    if b < 0x20 || b == 0x7f { return 2 }
+    if b < 0x80 && (at + 1 >= t.len() || t.byte(at + 1) < 0x80) { return 1 }
+    if std.text.cluster_at(t, at).width == 2 { 2 } else { 1 }
+}
+
+/// The column the cursor shows in at `at`. On a tab, that's the tab's last one.
+priv fn column(t: str, at: u64, insert: bool) -> u64 {
+    let x: u64 = 0
+    let i = line_lo(t, at)
+    while i < at { x += cells(t, i, x); i = next(t, i) }
+    if !insert && byte_is(t, at, '\t') { x + cells(t, at, x) - 1 } else { x }
+}
+
+/// The place in column `x` of the line at `at`. `past` allows the line's end.
+priv fn at_column(t: str, at: u64, x: u64, past: bool) -> u64 {
+    let i = line_lo(t, at)
+    let c: u64 = 0
+    while !eol(t, i) {
+        c += cells(t, i, c)
+        if c > x { return i }
+        i = next(t, i)
+    }
+    if past { i } else { on_char(t, i) }
+}
+
+// Words
+
+/// Blocks of characters that make words of their own, or none: the first, the last, and the kind.
+/// Kind 0 is space and 1 is punctuation.
+priv const KINDS: [u32; 90] = [
+    0x37e, 0x37e, 1, 0x387, 0x387, 1, 0x55a, 0x55f, 1, 0x589, 0x589, 1, 0x5be, 0x5be, 1
+    0x60c, 0x60c, 1, 0x61b, 0x61b, 1, 0x61f, 0x61f, 1, 0x66a, 0x66d, 1, 0x6d4, 0x6d4, 1
+    0x964, 0x965, 1, 0x1680, 0x1680, 0, 0x2000, 0x200b, 0, 0x200c, 0x2027, 1, 0x2028, 0x2029, 0
+    0x202a, 0x202e, 1, 0x202f, 0x202f, 0, 0x2030, 0x205e, 1, 0x205f, 0x205f, 0, 0x2060, 0x206f, 1
+    0x2070, 0x207f, 0x2070, 0x2080, 0x2094, 0x2080, 0x20a0, 0x27ff, 1, 0x2800, 0x28ff, 0x2800
+    0x2900, 0x2998, 1, 0x2e00, 0x2e7f, 1, 0x3000, 0x3000, 0, 0x3001, 0x3020, 1, 0x3040, 0x309f, 0x3040
+    0x30a0, 0x30ff, 0x30a0
+]
+priv const FAR_KINDS: [u32; 30] = [
+    0x3300, 0x9fff, 0x4e00, 0xac00, 0xd7a3, 0xac00, 0xf900, 0xfaff, 0x4e00, 0xfe30, 0xfe6b, 1
+    0xff00, 0xff0f, 1, 0xff1a, 0xff20, 1, 0xff3b, 0xff40, 1, 0xff5b, 0xff65, 1
+    0x20000, 0x2a6df, 0x4e00, 0x2a700, 0x2ebe0, 0x4e00
+]
+
+/// Whether a character belongs in a word.
+priv fn is_keyword(c: u32) -> bool { kind_of(c) >= 2 }
+
+/// What a character counts as when moving by words: 0 for space, 1 for punctuation, 2 for letters
+/// and digits, and more for scripts that make words of their own.
+priv fn kind_of(c: u32) -> u32 {
+    if c == ' ' || c == '\t' || c == '\n' || c == 0 || c == 0xa0 { return 0 }
+    if c < 0x80 { return if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' { 2 } else { 1 } }
+    if c < 0x100 { return if c >= 0xc0 || c == 0xb5 || c == 0xaa || c == 0xba { 2 } else { 1 } }
+    let i: u64 = 0
+    while i < 90 { if c >= KINDS[i] && c <= KINDS[i + 1] { return if is_emoji(c) { 3 } else { KINDS[i + 2] } }; i += 3 }
+    i = 0
+    while i < 30 { if c >= FAR_KINDS[i] && c <= FAR_KINDS[i + 1] { return FAR_KINDS[i + 2] }; i += 3 }
+    if is_emoji(c) { 3 } else { 2 }
+}
+
+/// Emoji stand apart from the words around them.
+priv fn is_emoji(c: u32) -> bool {
+    (c >= 0x1f000 && c < 0x1fb00) || (c >= 0x2600 && c < 0x27c0) || c == 0x203c || c == 0x2049 || c == 0x2122 || c == 0x2139
+        || (c >= 0x2194 && c < 0x219a) || c == 0x21a9 || c == 0x21aa || c == 0x231a || c == 0x231b || c == 0x2328 || c == 0x23cf
+        || (c >= 0x23e9 && c < 0x23f4) || (c >= 0x23f8 && c < 0x23fb) || c == 0x24c2 || c == 0x25aa || c == 0x25ab || c == 0x25b6
+        || c == 0x25c0 || (c >= 0x25fb && c < 0x25ff) || c == 0x2934 || c == 0x2935 || (c >= 0x2b05 && c < 0x2b08)
+        || c == 0x2b1b || c == 0x2b1c || c == 0x2b50 || c == 0x2b55
+}
+
+/// The kind of the character at `at`. With `big`, anything but space is the same kind.
+priv fn kind(t: str, at: u64, big: bool) -> u32 {
+    if eol(t, at) { return 0 }
+    let k = kind_of(std.text.decode_char(t, at).c)
+    if big && k > 0 { 1 } else { k }
+}
+
+/// Passes characters of kind `k`, and says whether that ran into the end of the note.
+priv fn pass(t: str, mut at: u64, k: u32, big: bool, back: bool) -> bool {
+    while kind(t, at, big) == k { if (if back { dec(t, mut at) } else { inc(t, mut at) }) == -1 { return true } }
+    false
+}
+
+/// `w`. With `stay`, the last word stops at the end of its line, as it does for operators.
+priv fn word_next(t: str, mut at: u64, n: u64, big: bool, stay: bool) -> bool {
+    for i in 0..n {
+        let k = kind(t, at, big)
+        let last = line_hi(t, at) >= t.len()
+        let r = inc(t, mut at)
+        if r == -1 || (r >= 1 && last) { return false }
+        let end = stay && i + 1 == n
+        if r >= 1 && end { return true }
+        if k != 0 {
+            while kind(t, at, big) == k {
+                r = inc(t, mut at)
+                if r == -1 || (r >= 1 && end) { return true }
+            }
+        }
+        while kind(t, at, big) == 0 {
+            if line_empty(t, at) { break }
+            r = inc(t, mut at)
+            if r == -1 || (r >= 1 && end) { return true }
+        }
+    }
+    true
+}
+
+/// `b`. With `stop`, a word it's already at the start of counts.
+priv fn word_back(t: str, mut at: u64, n: u64, big: bool, stop: bool) -> bool {
+    for i in 0..n {
+        let k = kind(t, at, big)
+        if dec(t, mut at) == -1 { return false }
+        let done = false
+        if !(stop && i == 0) || k == kind(t, at, big) || k == 0 {
+            while kind(t, at, big) == 0 {
+                if line_empty(t, at) { done = true; break }
+                if dec(t, mut at) == -1 { return true }
+            }
+            if !done && pass(t, mut at, kind(t, at, big), big, true) { return true }
+        }
+        if !done { let _ = inc(t, mut at) }
+    }
+    true
+}
+
+/// `e`. With `stop`, a word it's already at the end of counts. With `empty`, it stops at empty lines.
+priv fn word_end(t: str, mut at: u64, n: u64, big: bool, stop: bool, empty: bool) -> bool {
+    for i in 0..n {
+        let k = kind(t, at, big)
+        if inc(t, mut at) == -1 { return false }
+        let done = false
+        if kind(t, at, big) == k && k != 0 {
+            if pass(t, mut at, k, big, false) { return false }
+        } else if !(stop && i == 0) || k == 0 {
+            while kind(t, at, big) == 0 {
+                if empty && line_empty(t, at) { done = true; break }
+                if inc(t, mut at) == -1 { return false }
+            }
+            if !done && pass(t, mut at, kind(t, at, big), big, false) { return false }
+        }
+        if !done { let _ = dec(t, mut at) }
+    }
+    true
+}
+
+/// `ge`. With `stay`, it doesn't leave the line.
+priv fn word_end_back(t: str, mut at: u64, n: u64, big: bool, stay: bool) -> bool {
+    for _ in 0..n {
+        let k = kind(t, at, big)
+        let r = dec(t, mut at)
+        if r == -1 { return false }
+        if stay && r == 1 { return true }
+        if k != 0 {
+            while kind(t, at, big) == k {
+                r = dec(t, mut at)
+                if r == -1 || (stay && r == 1) { return true }
+            }
+        }
+        while kind(t, at, big) == 0 {
+            if line_empty(t, at) { break }
+            r = dec(t, mut at)
+            if r == -1 || (stay && r == 1) { return true }
+        }
+    }
+    true
+}
+
+// Sentences and paragraphs
+
+priv fn ends_sentence(b: u8) -> bool { b == '.' || b == '!' || b == '?' }
+
+priv fn closes(b: u8) -> bool { b == ')' || b == ']' || b == '"' || b == '\'' }
+
+/// The byte at `at`, or 0 at a line's end.
+priv fn char_at(t: str, at: u64) -> u8 { if eol(t, at) { 0 } else { t.byte(at) } }
+
+/// Whether a line starts a section by itself.
+priv fn starts_section(t: str, at: u64) -> bool { byte_is(t, line_lo(t, at), 0x0c) }
+
+/// `(` and `)`.
+priv fn sentence(t: str, mut at: u64, n: u64, back: bool) -> bool {
+    let p = at
+    let left = n
+    while left > 0 {
+        left -= 1
+        let was = p
+        let skip = true
+        let found = false
+        if eol(t, p) {
+            loop {
+                if (if back { decl(t, mut p) } else { incl(t, mut p) }) == -1 { break }
+                if !eol(t, p) { break }
+            }
+            found = !back
+        } else if !back && bol(t, p) && starts_section(t, p) {
+            let hi = line_hi(t, p)
+            if hi >= t.len() { return false }
+            p = hi + 1
+            found = true
+        } else if back { let _ = decl(t, mut p) }
+        if !found {
+            // Go back over the end of the sentence before.
+            let dot = false
+            loop {
+                let c = char_at(t, p)
+                if !(is_blank(c) || ends_sentence(c) || closes(c)) { break }
+                let q = p
+                if decl(t, mut q) == -1 || (line_empty(t, q) && !back) { break }
+                if dot { break }
+                if ends_sentence(c) { dot = true }
+                let d = char_at(t, q)
+                if closes(c) && !(ends_sentence(d) || closes(d)) { break }
+                let _ = decl(t, mut p)
+            }
+            let start = line_lo(t, p)
+            loop {
+                let c = char_at(t, p)
+                if c == 0 || (bol(t, p) && starts_section(t, p)) {
+                    if back && line_lo(t, p) != start { let hi = line_hi(t, p); p = if hi < t.len() { hi + 1 } else { p } }
+                    break
+                }
+                if ends_sentence(c) {
+                    let q = p
+                    let over = false
+                    loop {
+                        if inc(t, mut q) == -1 { over = true; break }
+                        if !closes(char_at(t, q)) { break }
+                    }
+                    let d = char_at(t, q)
+                    if over || is_blank(d) || d == 0 {
+                        p = q
+                        if eol(t, p) { let _ = inc(t, mut p) }
+                        break
+                    }
+                }
+                if (if back { decl(t, mut p) } else { incl(t, mut p) }) == -1 {
+                    if left > 0 { return false }
+                    skip = false
+                    break
+                }
+            }
+        }
+        while skip && is_blank(char_at(t, p)) { if incl(t, mut p) == -1 { break } }
+        if was == p {
+            // It didn't go anywhere, so move one place and try again.
+            if (if back { decl(t, mut p) } else { incl(t, mut p) }) == -1 {
+                if left > 0 { return false }
+                break
+            }
+            left += 1
+        }
+    }
+    at = p
+    true
+}
+
+/// `{` and `}`. Returns whether the character it lands on is included.
+priv fn paragraph(t: str, mut at: u64, n: u64, back: bool) -> Option<bool> {
+    let p = line_lo(t, at)
+    for i in 0..n {
+        let past = false
+        let first = true
+        loop {
+            if !eol(t, p) { past = true }
+            if !first && past && (eol(t, p) || starts_section(t, p)) { break }
+            first = false
+            let hi = line_hi(t, p)
+            if if back { p == 0 } else { hi >= t.len() } {
+                if i + 1 < n { return .None }
+                break
+            }
+            p = if back { line_lo(t, p - 1) } else { hi + 1 }
+        }
+    }
+    let hi = line_hi(t, p)
+    if !back && hi >= t.len() && hi > p { at = on_char(t, hi); return .Some(true) }
+    at = p
+    .Some(false)
+}
+
+// Brackets
+
+/// The bracket that goes with `c`, and whether it comes before it.
+priv fn partner(c: u8, angle: bool) -> Option<(u8, bool)> {
+    match c {
+        '(' => .Some((')', false))
+        ')' => .Some(('(', true))
+        '[' => .Some((']', false))
+        ']' => .Some(('[', true))
+        '{' => .Some(('}', false))
+        '}' => .Some(('{', true))
+        '<' if angle => .Some(('>', false))
+        '>' if angle => .Some(('<', true))
+        _ => .None
+    }
+}
+
+/// How many backslashes come right before `at` on its line.
+priv fn slashes(t: str, at: u64) -> u64 {
+    let n: u64 = 0
+    while at > n && t.byte(at - n - 1) == '\\' { n += 1 }
+    n
+}
+
+/// Whether the quotes on a line can be paired up, and whether `at` is inside a pair.
+priv fn quoting(t: str, at: u64, back: bool) -> (bool, bool) {
+    let lo = line_lo(t, at)
+    let hi = line_hi(t, at)
+    let n: u64 = 0
+    let inside = false
+    let i = lo
+    let stop = at + (if back { 1 } else { 0 })
+    while i < hi {
+        if i == stop { inside = n % 2 == 1 }
+        let b = t.byte(i)
+        if b == '"' && !(i > lo && t.byte(i - 1) == '\'' && byte_is(t, i + 1, '\'')) { n += 1 }
+        if b == '\\' && i + 1 < hi { i += 1 }
+        i += 1
+    }
+    (n % 2 == 0, inside)
+}
+
+/// Finds the `seek` that pairs with the `keep` at `from`, or that closes around it. With `plain`,
+/// brackets in quotes count like any others.
+priv fn match_pair(t: str, from: u64, keep: u8, seek: u8, back: bool, escaped: bool, plain: bool) -> Option<u64> {
+    let p = from
+    let depth: u64 = 0
+    let quoted = false
+    // Whether the search began inside quotes, once that's known.
+    let began: Option<bool> = .None
+    let (even, _) = quoting(t, p, back)
+    let fresh = true
+    loop {
+        if back {
+            if p == 0 { return .None }
+            if t.byte(p - 1) == '\n' { p -= 1; fresh = true } else { p = prev(t, p) }
+        } else if eol(t, p) {
+            if p >= t.len() { return .None }
+            p += 1
+            fresh = true
+        } else { p = next(t, p) }
+        if !plain && fresh {
+            fresh = false
+            let (pairs, inside) = quoting(t, p, back)
+            even = pairs
+            if !pairs {
+                quoted = false
+                let lo = line_lo(t, p)
+                let hi = line_hi(t, p)
+                if hi > lo && t.byte(hi - 1) == '\\' {
+                    even = true
+                    if began is .None { quoted = true; began = .Some(true) } else if back { quoted = true }
+                }
+                if lo > 1 && t.byte(lo - 2) == '\\' {
+                    even = true
+                    if began is .None { quoted = inside; if inside { began = .Some(true) } } else if !back { quoted = true }
+                }
+            }
+        }
+        if began is .None { began = .Some(false) }
+        let c = char_at(t, p)
+        if c == 0 {
+            if bol(t, p) || t.byte(p - 1) != '\\' { quoted = false; began = .Some(false) }
+            continue
+        }
+        if c == '"' {
+            if even && !plain && slashes(t, p) % 2 == 0 { quoted = !quoted; began = .Some(false) }
+            if keep != '"' { continue }
+        }
+        if c == '\'' && !plain {
+            let lo = line_lo(t, p)
+            if back {
+                if p > lo + 1 {
+                    if t.byte(p - 2) == '\'' { p -= 2; continue }
+                    if t.byte(p - 2) == '\\' && p > lo + 2 && t.byte(p - 3) == '\'' { p -= 3; continue }
+                }
+            } else if !eol(t, p + 1) {
+                if t.byte(p + 1) == '\\' && !eol(t, p + 2) && byte_is(t, p + 3, '\'') { p += 3; continue }
+                if byte_is(t, p + 2, '\'') { p += 2; continue }
+            }
+            continue
+        }
+        if (!quoted || began == .Some(true)) && (c == keep || c == seek) && (slashes(t, p) % 2 == 1) == escaped {
+            if c == keep { depth += 1 } else if depth == 0 { return .Some(p) } else { depth -= 1 }
+        }
+    }
+}
+
+/// `%`: the partner of the first bracket at or after `at` on its line.
+priv fn match_here(t: str, at: u64) -> Option<u64> {
+    let p = on_char(t, at)
+    while !eol(t, p) {
+        if partner(t.byte(p), false) is .Some(k) { return match_pair(t, p, t.byte(p), k.0, k.1, slashes(t, p) % 2 == 1, false) }
+        p = next(t, p)
+    }
+    .None
+}
+
+/// The nearest `want` that opens or closes around `at`.
+priv fn unclosed(t: str, at: u64, want: u8, plain: bool) -> Option<u64> {
+    let .Some(k) = partner(want, true) else { return .None }
+    match_pair(t, at, k.0, want, !k.1, false, plain)
+}
+
+// Text objects
+
+/// Goes back to the start of this run of one kind of character.
+priv fn run_lo(t: str, at: u64, big: bool) -> u64 {
+    let k = kind(t, at, big)
+    let p = at
+    while !bol(t, p) {
+        let q = prev(t, p)
+        if kind(t, q, big) != k { break }
+        p = q
+    }
+    p
+}
+
+/// `iw`, `aw`, `iW` and `aW`. In Visual mode, `lo` is where the selection began.
+priv fn word_object(t: str, at: u64, n: u64, around: bool, big: bool, visual: bool, lo: u64) -> Option<Goal> {
+    let p = at
+    let from = lo
+    let left = n
+    let incl_end = true
+    let white = false
+    if !visual || at == lo {
+        p = run_lo(t, p, big)
+        from = p
+        if (kind(t, p, big) == 0) == around {
+            if !word_end(t, mut p, 1, big, true, true) { return .Some(Goal { from: if visual { lo } else { p }, at: p, short: true }) }
+        } else {
+            let _ = word_next(t, mut p, 1, big, true)
+            if bol(t, p) { let _ = decl(t, mut p) } else { p = prev(t, p) }
+            white = around
+        }
+        left -= 1
+    }
+    let start = from
+    while left > 0 {
+        incl_end = true
+        if visual && p < from {
+            if decl(t, mut p) == -1 { return .Some(Goal { from, at: p, short: true }) }
+            if around != (kind(t, p, big) != 0) {
+                if !word_back(t, mut p, 1, big, true) { return .Some(Goal { from, at: p, short: true }) }
+            } else {
+                if !word_end_back(t, mut p, 1, big, true) { return .Some(Goal { from, at: p, short: true }) }
+                let _ = incl(t, mut p)
+            }
+        } else {
+            if incl(t, mut p) == -1 { return .Some(Goal { from, at: p, short: true }) }
+            if around != (kind(t, p, big) == 0) {
+                if !word_next(t, mut p, 1, big, true) && left > 1 { return .Some(Goal { from, at: p, short: true }) }
+                // Just past a line break, leave out the next line's first character.
+                if bol(t, p) { incl_end = false } else { p = prev(t, p) }
+            } else if !word_end(t, mut p, 1, big, true, true) { return .Some(Goal { from, at: p, short: true }) }
+        }
+        left -= 1
+    }
+    if white && (kind(t, p, big) != 0 || (bol(t, p) && !incl_end)) && !bol(t, start) {
+        // There's no space after it to take, so take the space before it, but not an indent.
+        let q = run_lo(t, prev(t, start), big)
+        if kind(t, q, big) == 0 && !bol(t, q) { from = q }
+    }
+    .Some(Goal { from, at: p, incl: incl_end })
+}
+
+/// Goes back to the first space in this run of spaces, across lines.
+priv fn blank_lo(t: str, mut at: u64) {
+    while decl(t, mut at) != -1 { if !is_blank(char_at(t, at)) { let _ = incl(t, mut at); break } }
+}
+
+/// Goes over sentences and the spaces between them, `n` of either.
+priv fn sentences_on(t: str, mut at: u64, n: u64, start: bool) {
+    let at_start = start
+    for i in 0..n {
+        let _ = sentence(t, mut at, 1, false)
+        if at_start { blank_lo(t, mut at) }
+        if i + 1 == n || at_start { let _ = decl(t, mut at) }
+        at_start = !at_start
+    }
+}
+
+/// `is` and `as`.
+priv fn sentence_object(t: str, at: u64, n: u64, around: bool, visual: bool, lo: u64) -> Option<Goal> {
+    let start = at
+    let p = at
+    let _ = sentence(t, mut p, 1, false)
+    let q = at
+    if !visual || start == lo {
+        while is_blank(char_at(t, q)) { if incl(t, mut q) == -1 { break } }
+        let blank = q == p
+        if blank { blank_lo(t, mut start) } else {
+            let _ = sentence(t, mut p, 1, true)
+            start = p
+        }
+        let k = if around { n * 2 } else if blank { n - 1 } else { n }
+        if k > 0 { sentences_on(t, mut p, k, true) } else { let _ = decl(t, mut p) }
+        if around {
+            if blank {
+                blank_lo(t, mut p)
+                if is_blank(char_at(t, p)) { let _ = decl(t, mut p) }
+            } else if !is_blank(char_at(t, p)) { blank_lo(t, mut start) }
+        }
+        if !visual {
+            let q = p
+            let last = incl(t, mut q) == -1
+            return .Some(Goal { from: start, at: q, incl: last })
+        }
+        if start != p { return .Some(Goal { from: start, at: p, incl: true }) }
+        // A single space before a sentence would get stuck, so take more.
+        return sentence_more(t, start, q, p, n, around, lo)
+    }
+    sentence_more(t, at, q, p, n, around, lo)
+}
+
+/// Takes more sentences into a selection that began at `lo` and has its cursor at `at`. `after` is
+/// where the next sentence starts, and `look` is how far the spaces before it have been checked.
+priv fn sentence_more(t: str, at: u64, look: u64, after: u64, n: u64, around: bool, lo: u64) -> Option<Goal> {
+    let p = after
+    let q = look
+    let k = if around { n * 2 } else { n }
+    if at < lo {
+        let fresh = true
+        let _ = decl(t, mut q)
+        while q < p {
+            if !is_blank(char_at(t, q)) { fresh = false; break }
+            if incl(t, mut q) == -1 { break }
+        }
+        if !fresh {
+            let _ = sentence(t, mut p, 1, true)
+            if p == at { fresh = true } else { let _ = sentence(t, mut p, 1, false) }
+        }
+        for _ in 0..k {
+            if fresh { blank_lo(t, mut p) }
+            if !fresh || (!around && !is_blank(char_at(t, p))) { let _ = sentence(t, mut p, 1, true) }
+            fresh = !fresh
+        }
+        return .Some(Goal { from: lo, at: p, incl: true, keep: true })
+    }
+    let _ = incl(t, mut q)
+    let fresh = true
+    if q != p {
+        fresh = false
+        while q < p {
+            if !is_blank(char_at(t, q)) { fresh = true; break }
+            if incl(t, mut q) == -1 { break }
+        }
+        if fresh { let _ = sentence(t, mut p, 1, true) } else { p = at }
+    }
+    sentences_on(t, mut p, k, fresh)
+    .Some(Goal { from: lo, at: p, incl: true, keep: true })
+}
+
+/// `ip` and `ap`.
+priv fn paragraph_object(t: str, at: u64, n: u64, around: bool, visual: bool, whole: bool, anchor: u64) -> Option<Goal> {
+    let lo = line_lo(t, at)
+    if visual && lo != line_lo(t, anchor) { return paragraph_more(t, lo, n, around, anchor) }
+    let white = line_white(t, lo)
+    let from = lo
+    while from > 0 {
+        let up = line_lo(t, from - 1)
+        if line_white(t, up) != white || (!white && starts_section(t, from)) { break }
+        from = up
+    }
+    // `end` is the start of the last line taken so far, or none before the first.
+    let end: Option<u64> = .None
+    let after = from
+    loop {
+        if !line_white(t, after) { break }
+        end = .Some(after)
+        let hi = line_hi(t, after)
+        if hi >= t.len() { after = t.len() + 1; break }
+        after = hi + 1
+    }
+    let left = if !around && white { n - 1 } else { n }
+    while left > 0 {
+        left -= 1
+        if after > t.len() { return .None }
+        let gap = !around && line_white(t, after)
+        if !gap {
+            end = .Some(after)
+            after = line_after(t, after)
+            while after <= t.len() && !line_white(t, after) && !starts_section(t, after) { end = .Some(after); after = line_after(t, after) }
+        }
+        if left == 0 && white && around { break }
+        if around || gap { while after <= t.len() && line_white(t, after) { end = .Some(after); after = line_after(t, after) } }
+    }
+    let to = end ?? from
+    if !white && !line_white(t, to) && around { while from > 0 && line_white(t, line_lo(t, from - 1)) { from = line_lo(t, from - 1) } }
+    // Taking the one blank line it's already on would get stuck, so take more.
+    if visual && whole && from == lo { return paragraph_more(t, lo, n, around, anchor) }
+    .Some(Goal { from: if visual && line_lo(t, anchor) == from { anchor } else { from }, at: to, lines: true })
+}
+
+/// The start of the next line, or past the end of the note.
+priv fn line_after(t: str, at: u64) -> u64 { let hi = line_hi(t, at); if hi >= t.len() { t.len() + 1 } else { hi + 1 } }
+
+/// Takes more paragraphs into a selection that began at `anchor` and has its cursor on line `lo`.
+priv fn paragraph_more(t: str, lo: u64, n: u64, around: bool, anchor: u64) -> Option<Goal> {
+    let back = lo < line_lo(t, anchor)
+    let p = lo
+    for _ in 0..n {
+        if is_edge(t, p, back) { return .Some(Goal { from: anchor, at: p, short: true }) }
+        let was: Option<bool> = .None
+        for _ in 0..2u64 {
+            let q = beside(t, p, back)
+            let white = line_white(t, q)
+            if was == .Some(white) { break }
+            p = q
+            while !is_edge(t, p, back) {
+                let q = beside(t, p, back)
+                if line_white(t, q) != white || (!white && starts_section(t, if back { p } else { q })) { break }
+                p = q
+            }
+            if !around || is_edge(t, p, back) { break }
+            was = .Some(white)
+        }
+    }
+    .Some(Goal { from: anchor, at: p, lines: true, keep: true })
+}
+
+priv fn is_edge(t: str, lo: u64, back: bool) -> bool { if back { lo == 0 } else { line_hi(t, lo) >= t.len() } }
+
+/// The start of the line above or below the one that starts at `lo`.
+priv fn beside(t: str, lo: u64, back: bool) -> u64 { if back { line_lo(t, lo - 1) } else { line_hi(t, lo) + 1 } }
+
+/// `i(`, `a[` and the like.
+priv fn block_object(t: str, at: u64, n: u64, around: bool, open: u8, visual: bool, lo: u64) -> Option<Goal> {
+    let .Some(k) = partner(open, true) else { return .None }
+    let close = k.0
+    let p = at
+    let old_lo = at
+    let old_hi = at
+    if !visual || at == lo {
+        if open == '{' { while p < indent_end(t, p) { if inc(t, mut p) != 0 { break } } }
+        if byte_is(t, p, open) { p += 1 }
+    } else if lo < at { old_lo = lo; p = lo } else { old_hi = lo }
+    let start = p
+    let inside = unclosed(t, p, open, true) is .Some(_)
+    for _ in 0..n {
+        // Outside any block, it goes on to the next one.
+        let q = if inside { unclosed(t, start, open, true) } else { match_pair(t, start, close, open, false, false, true) }
+        let .Some(q) = q else { return .None }
+        start = q
+    }
+    let end = unclosed(t, start, close, false)?
+    if around { return .Some(Goal { from: start, at: end, incl: true }) }
+    let sol = false
+    let from = start
+    let to = end
+    loop {
+        from = start
+        to = end
+        let _ = incl(t, mut from)
+        sol = bol(t, to)
+        let _ = decl(t, mut to)
+        while !eol(t, to) && to < indent_end(t, to) { sol = true; if decl(t, mut to) != 0 { break } }
+        if !visual { break }
+        if from == end { return .None }
+        if from >= old_lo && old_hi >= to && from != to {
+            let q = old_lo
+            let _ = decl(t, mut q)
+            start = unclosed(t, q, open, false)?
+            end = unclosed(t, start, close, false)?
+            continue
+        }
+        break
+    }
+    if visual {
+        if sol && !eol(t, to) { let _ = inc(t, mut to) }
+        return .Some(Goal { from, at: to, incl: true })
+    }
+    if sol { let _ = incl(t, mut to); return .Some(Goal { from, at: to }) }
+    if from <= to { return .Some(Goal { from, at: to, incl: true }) }
+    .Some(Goal { from, at: from })
+}
+
+/// The next `q` on this line at or after `at`. With `esc`, a backslash hides the one after it.
+priv fn quote_after(t: str, at: u64, q: u8, esc: bool) -> Option<u64> {
+    let i = at
+    while !eol(t, i) {
+        if esc && t.byte(i) == '\\' { i += 1; if eol(t, i) { return .None } } else if t.byte(i) == q { return .Some(i) }
+        i = next(t, i)
+    }
+    .None
+}
+
+/// The `q` before `at` on this line, or the line's start.
+priv fn quote_before(t: str, at: u64, q: u8, esc: bool) -> u64 {
+    let i = at
+    while !bol(t, i) {
+        i = prev(t, i)
+        let n = if esc { slashes(t, i) } else { 0 }
+        if n % 2 == 1 { i -= n } else if t.byte(i) == q { break }
+    }
+    i
+}
+
+/// `i"`, `a'` and the like. They stay on one line.
+priv fn quote_object(t: str, at: u64, n: u64, around: bool, q: u8, visual: bool, lo: u64) -> Option<Goal> {
+    if visual && line_lo(t, lo) != line_lo(t, at) { return .None }
+    let empty = !visual || lo == at
+    let ahead = visual && lo < at
+    let a = std.num.min(lo, at)
+    let z = std.num.max(lo, at)
+    let within = false
+    let holds = false
+    if !empty {
+        within = !bol(t, a) && t.byte(a - 1) == q && !eol(t, z) && byte_is(t, z + 1, q)
+        for i in a..std.num.min(z + 1, line_hi(t, a)) { if t.byte(i) == q { holds = true } }
+    }
+    let from = at
+    let to = at
+    if !empty && byte_is(t, at, q) {
+        if ahead {
+            from = quote_after(t, at + 1, q, false)?
+            if quote_after(t, from + 1, q, true) is .Some(k) { to = k } else { to = from; from = at }
+        } else {
+            to = quote_before(t, at, q, false)
+            if !byte_is(t, to, q) { return .None }
+            from = quote_before(t, to, q, true)
+            if !byte_is(t, from, q) { from = to; to = at }
+        }
+    } else if byte_is(t, at, q) || !empty {
+        let first = at
+        if !empty { first = if ahead { quote_after(t, at, q, false) ?? line_lo(t, at) } else { quote_before(t, at, q, false) } }
+        if !empty && ahead && quote_after(t, at, q, false) is .None { return .None }
+        // It could be an opening or a closing quote, so pair them up from the line's start.
+        from = line_lo(t, at)
+        loop {
+            from = quote_after(t, from, q, false)?
+            if from > first { return .None }
+            to = quote_after(t, from + 1, q, true)?
+            if from <= first && first <= to { break }
+            from = to + 1
+        }
+    } else {
+        from = quote_before(t, at, q, true)
+        if !byte_is(t, from, q) { from = quote_after(t, from, q, false)? }
+        to = quote_after(t, from + 1, q, true)?
+    }
+    if around {
+        if blank_at(t, to + 1) { while blank_at(t, to + 1) { to += 1 } } else { while !bol(t, from) && is_blank(t.byte(from - 1)) { from -= 1 } }
+    }
+    if !around && n < 2 && (empty || !within) { from += 1 }
+    let whole = around || n > 1 || (!empty && within)
+    if !visual {
+        if whole { let r = inc(t, mut to); return .Some(Goal { from, at: to, incl: r == 2 }) }
+        return .Some(Goal { from, at: to })
+    }
+    if whole { let _ = inc(t, mut to) }
+    if empty || ahead {
+        let fresh = empty || (ahead && !holds && (within || (!byte_is(t, lo, q) && (bol(t, lo) || t.byte(lo - 1) != q))))
+        let _ = dec(t, mut to)
+        return .Some(Goal { from: if fresh { from } else { lo }, at: to, incl: true })
+    }
+    let anchor = lo
+    if within || (!holds && !byte_is(t, lo, q) && (eol(t, lo) || !byte_is(t, lo + 1, q))) { let _ = dec(t, mut to); anchor = to }
+    .Some(Goal { from: anchor, at: from, incl: true })
+}

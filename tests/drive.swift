@@ -154,6 +154,94 @@ func rawImage(_ name: String, type: NSPasteboard.PasteboardType = .png) throws {
     try setBoard([item])
 }
 
+/// Presses the real keys for some text on a US keyboard, with "\u{1b}" for Escape.
+func keys(_ text: String) throws {
+    let codes: [Character: CGKeyCode] = [
+        "a":0,"s":1,"d":2,"f":3,"h":4,"g":5,"z":6,"x":7,"c":8,"v":9,"b":11,"q":12,"w":13,"e":14,"r":15,"y":16,"t":17,
+        "1":18,"2":19,"3":20,"4":21,"6":22,"5":23,"=":24,"9":25,"7":26,"-":27,"8":28,"0":29,"]":30,"o":31,"u":32,"[":33,
+        "i":34,"p":35,"\n":36,"l":37,"j":38,"'":39,"k":40,";":41,"\\":42,",":43,"/":44,"n":45,"m":46,".":47,"\t":48,
+        " ":49,"`":50,"\u{1b}":53]
+    let shifted: [Character: Character] = [":":";","$":"4","^":"6","*":"8","#":"3","%":"5","{":"[","}":"]","?":"/","\"":"'","~":"`","(":"9",")":"0","_":"-","|":"\\","<":",",">":".","+":"="]
+    for ch in text {
+        let base = shifted[ch] ?? Character(ch.lowercased())
+        guard let code = codes[base] else { throw Stop.failed("No key for \(ch)") }
+        try press(code, shifted[ch] != nil || ch.isUppercase ? .maskShift : [], 0.03)
+    }
+    settle(0.12)
+}
+
+/// Run this in a fresh test library. It turns Vim keys on and leaves them on.
+func vim() throws {
+    try expect("a fresh note", initial == "# Quick trip\n")
+    try press(40, .maskCommand, 0.4)
+    try keys("vim keys\n")
+    settle(0.3)
+    try keys("Goalpha one\nbeta two\ngamma three\u{1b}")
+    settle(0.7)
+    let base = "# Quick trip\n\nalpha one\nbeta two\ngamma three"
+    try expect("real keys type in Insert mode", read() == base)
+    try keys("gg0jjwx")
+    settle(0.7)
+    try expect("motions and x", read() == base.replacingOccurrences(of: "alpha one", with: "alpha ne"))
+    try keys("u")
+    settle(0.7)
+    try expect("u undoes", read() == base)
+    try keys("gg0/gamma\n")
+    try press(31, .maskControl)
+    try keys("x")
+    settle(0.7)
+    try expect("Control-O jumps back from a search", read() == base.replacingOccurrences(of: "# Quick", with: " Quick"))
+    try press(6, .maskCommand)
+    settle(0.7)
+    try expect("Command-Z undoes a Vim command", read() == base)
+    try keys("gg0/gamma\n")
+    try press(31, .maskControl)
+    try press(34, .maskControl)
+    try keys("x")
+    settle(0.7)
+    try expect("Control-I jumps forward again", read() == base.replacingOccurrences(of: "gamma", with: "amma"))
+    try keys("u")
+    // A held key repeats instead of offering accents.
+    try keys("gg0jj")
+    try guardFocus()
+    for i in 0..<5 {
+        let e = CGEvent(keyboardEventSource: nil, virtualKey: 7, keyDown: true)!
+        e.flags = []
+        e.setIntegerValueField(.keyboardEventAutorepeat, value: i == 0 ? 0 : 1)
+        e.post(tap: .cghidEventTap)
+        settle(0.04)
+    }
+    CGEvent(keyboardEventSource: nil, virtualKey: 7, keyDown: false)!.post(tap: .cghidEventTap)
+    settle(0.8)
+    try expect("holding a key repeats it", read() == base.replacingOccurrences(of: "alpha", with: ""))
+    try keys("5u")
+    settle(0.7)
+    try expect("a count on u undoes them all", read() == base)
+    try keys("A and more")
+    try press(13, .maskControl)
+    try press(33, .maskControl)
+    try keys("x")
+    settle(0.7)
+    try expect("Control-W and Control-[ work, and the window stays", read() == base.replacingOccurrences(of: "alpha one", with: "alpha one and"))
+    // Control-W is an undo step of its own.
+    try keys("uuu")
+    try press(15, .maskControl)
+    settle(0.7)
+    try expect("Control-R redoes", read() == base.replacingOccurrences(of: "alpha one", with: "alpha one and more"))
+    try keys("u\u{1b}\u{1b}\u{1b}")
+    settle(0.5)
+    try expect("Escape doesn't hide the window", app.isActive && !app.isHidden)
+    try press(15, .maskCommand, 0.7)
+    try keys("gg0jjciwomega\u{1b}")
+    settle(0.7)
+    try expect("the rendered page takes the same keys", read() == base.replacingOccurrences(of: "alpha", with: "omega"))
+    try keys(":%s/o/0/g\n")
+    settle(0.7)
+    try expect(":s replaces", read() == base.replacingOccurrences(of: "alpha", with: "omega").replacingOccurrences(of: "o", with: "0"))
+    try keys("u")
+    settle(0.7)
+}
+
 // Run these two phases in a new test library. After "portable", quit the
 // editor and move the entire notes folder before starting "moved".
 func portable() throws {
@@ -727,6 +815,7 @@ func drive() throws {
         case "views": try views()
         case "resizing": try resizing()
         case "edges": try edges()
+        case "vim": try vim()
         case "preview": try previews()
         case "picker": try picker()
         case "menu": try contextMenu()
